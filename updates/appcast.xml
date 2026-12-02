@@ -3,6 +3,22 @@
     <channel>
         <title>Thread</title>
         <item>
+            <title>1.0.21</title>
+            <pubDate>Tue, 01 Dec 2026 22:14:36 -0700</pubDate>
+            <sparkle:version>121</sparkle:version>
+            <sparkle:shortVersionString>1.0.21</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://raw.githubusercontent.com/salesforce-misc/thread/main/updates/Thread-1.0.21.dmg" length="6088851" type="application/octet-stream" sparkle:edSignature="szl/zOTmgTJwEfVr3FPfVzHGJmouiOGE0yiZBbR4ZDgy9uDMdDNmokIw8aIU69N02gh7ubrtfX8sIeLFpSb/CQ=="/>
+            <sparkle:deltas>
+                <enclosure url="https://raw.githubusercontent.com/salesforce-misc/thread/main/updates/Thread121-120.delta" sparkle:deltaFrom="120" length="494810" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="UNE+0lcgoh2oaqhnHWn0UiuDM3Nq6WdLc5OOeYj3iRbytwHaDKPsxKmTK/l8SD7NMm9hWSzSxyYV4lp60X0PCA=="/>
+                <enclosure url="https://raw.githubusercontent.com/salesforce-misc/thread/main/updates/Thread121-119.delta" sparkle:deltaFrom="119" length="508494" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="SXHVn/egkcTnrowjgDofbhYS25RsM20DvZYyfuA3g32uc65CJVUzvMWkKZBeLlyR+BmGURRQoRcQhKyM6GHxCA=="/>
+                <enclosure url="https://raw.githubusercontent.com/salesforce-misc/thread/main/updates/Thread121-118.delta" sparkle:deltaFrom="118" length="740958" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="OZ8LECr6bvKXi0HiAFJ0odj8CBdBLCG5uiUAmL+9c7uFre4fk1GMTLkcUWccDQT7YxOp3ZxJnWKVJlj1Ae1HBQ=="/>
+                <enclosure url="https://raw.githubusercontent.com/salesforce-misc/thread/main/updates/Thread121-117.delta" sparkle:deltaFrom="117" length="794858" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="2p5ER3yuMlrTMs4ZwV2VdlCBQIwTGYpVxJZCaWiF9JD9ClAF88Uf9TlxR+GMbPOlnHLNVjWncoKmrgS6UOhJAQ=="/>
+                <enclosure url="https://raw.githubusercontent.com/salesforce-misc/thread/main/updates/Thread121-116.delta" sparkle:deltaFrom="116" length="811430" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="fYd+gZLrjeYkvKD8uexCzYNCkYbx5KlvEE/qVrrw9YdZyO00cpYoqapgmaJWF0o5NEubwrWQN5kyJs0cooC4AQ=="/>
+            </sparkle:deltas>
+        </item>
+        <item>
             <title>1.0.20</title>
             <pubDate>Tue, 01 Dec 2026 09:34:03 -0700</pubDate>
             <sparkle:version>120</sparkle:version>
@@ -32,22 +48,6 @@
                 <enclosure url="https://raw.githubusercontent.com/salesforce-misc/thread/main/updates/Thread119-116.delta" sparkle:deltaFrom="116" length="757102" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="yPq2sHKIVYheniS9XS1dXuEiRbDIhUKZuBROJd5WYCKC0UvZz7j/CsaxSSEB9vZW7Fh6zNSIA2UoR2BbjmjgDw=="/>
                 <enclosure url="https://raw.githubusercontent.com/salesforce-misc/thread/main/updates/Thread119-115.delta" sparkle:deltaFrom="115" length="1066574" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="wva8e3dNPbfNTK4TI+ILweDSu1xtOJIkbTD4sTeBjxM7i0yI6ztgoEMZdDI4aXdQVNN2R8S02xD4pcmE/r2fCg=="/>
                 <enclosure url="https://raw.githubusercontent.com/salesforce-misc/thread/main/updates/Thread119-114.delta" sparkle:deltaFrom="114" length="1151458" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="0FQMjSy/kjgobueLz4NDWCGsJIU6faatxK3N/7zaHeY6TvydeKwzhBSEZS+wnw+girBfIbnebmhngFUPRLwfAQ=="/>
-            </sparkle:deltas>
-        </item>
-        <item>
-            <title>1.0.18</title>
-            <pubDate>Fri, 27 Nov 2026 21:32:47 -0700</pubDate>
-            <sparkle:version>118</sparkle:version>
-            <sparkle:shortVersionString>1.0.18</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://raw.githubusercontent.com/salesforce-misc/thread/main/updates/Thread-1.0.18.dmg" length="5890715" type="application/octet-stream" sparkle:edSignature="WF5b0LMfvefrjMiwmt0b886bk4wG5SvPcXFOQ15sosXSkVekTslI8hT4k+Q1GVRgm2ShHPd2SWkCslttYVhTAA=="/>
-            <sparkle:deltas>
-                <enclosure url="https://raw.githubusercontent.com/salesforce-misc/thread/main/updates/Thread118-117.delta" sparkle:deltaFrom="117" length="439138" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="2hKcZMlUdlroB2R328ksnJx0d7iLyrd4HussB1Rmz56+bjBN97ikOwrXZP4BWp+b9GK0XvuuLGfcb8CwMSarCg=="/>
-                <enclosure url="https://raw.githubusercontent.com/salesforce-misc/thread/main/updates/Thread118-116.delta" sparkle:deltaFrom="116" length="464746" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="CoKAAlLPJgI34h1spK+BsC6HvU7YRjzFKgi1fO+huzyt3XbB8I3Kp2ah9ddTEifVCMplqXk4RMMBl3qdlCN+Cg=="/>
-                <enclosure url="https://raw.githubusercontent.com/salesforce-misc/thread/main/updates/Thread118-115.delta" sparkle:deltaFrom="115" length="868054" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="LPeAC9HlteG1mg6w7K3c1sya9uNBdtfdED4d7g907BzE8P9ea8avnqmIqz3IG5rJUiL4BYq+7Ay9lcw8XkwVAg=="/>
-                <enclosure url="https://raw.githubusercontent.com/salesforce-misc/thread/main/updates/Thread118-114.delta" sparkle:deltaFrom="114" length="958166" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="5D8YfxrQjAyZah1PVlDlO/sJHjqL51LOCMLFfk/bZ1Ebqz35XH/1iyVcA+Yr4pg0ZK9g6ypDnT5nbFvwFIquDg=="/>
-                <enclosure url="https://raw.githubusercontent.com/salesforce-misc/thread/main/updates/Thread118-113.delta" sparkle:deltaFrom="113" length="1366562" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977808" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="4lWulC505LB5eYX3q3K9F6wqLrH7aPKo30OPjIPPBl57iQnE+g4UhXyIY8r1Shm4zsYY/JWRW2qZz+v76AVjAA=="/>
             </sparkle:deltas>
         </item>
     </channel>
