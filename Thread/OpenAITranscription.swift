@@ -138,6 +138,8 @@ enum OpenAITranscription {
 final class OpenAIMeetingTranscriber: LiveTranscriber {
     var onUpdate: ((String, Bool, TimeInterval) -> Void)?
     var onError: ((Error) -> Void)?
+    var peerStatus: String? { nil }
+    var primaryLaneLabel: String? { nil }
 
     private let source: TranscriptionSource
     private let ingestQueue = DispatchQueue(label: "thread.openai.stt.ingest")

@@ -357,9 +357,17 @@ private struct StoredBYOKKey: Identifiable {
     var role: LLMKeyRole
 }
 
+/// Where these controls are drawn. Setup keeps the glass cards. The Settings
+/// window uses the same grouped form as Storage.
+enum BYOKChrome {
+    case setupCards
+    case settingsForm
+}
+
 /// Setup cards: LLM and transcription. Separate Keychain keys; transcription
 /// reuses the LLM key until you set one of its own.
 struct BringYourOwnLLMSettings: View {
+    var chrome: BYOKChrome = .setupCards
     @AppStorage(AppSettings.bringYourOwnLLMEnabledKey) private var enabled = false
     @AppStorage(AppSettings.bringYourOwnTranscriptionEnabledKey) private var transcriptionEnabled = false
     @AppStorage(AppSettings.llmProviderKey) private var providerRaw = LLMProvider.openAI.rawValue
@@ -446,10 +454,17 @@ struct BringYourOwnLLMSettings: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            llmCard
-            transcriptionCard
-            savedKeysCard
+        Group {
+            switch chrome {
+            case .setupCards:
+                VStack(alignment: .leading, spacing: 18) {
+                    llmCard
+                    transcriptionCard
+                    savedKeysCard
+                }
+            case .settingsForm:
+                settingsForm
+            }
         }
         .onAppear {
             apiKey = LLMAPIKeyStore.load(provider: provider.rawValue)
@@ -542,6 +557,125 @@ struct BringYourOwnLLMSettings: View {
             if !detail.isEmpty { generationHint = detail }
         default:
             llmStatus = .unreachable
+        }
+    }
+
+    private var settingsForm: some View {
+        Form {
+            Section("Bring Your Own LLM") {
+                Toggle("Use your own key", isOn: $enabled)
+                Text(enabled
+                     ? "Enhance and Ask use this Keychain key instead of Apple Intelligence. Turning this off keeps the key in Keychain."
+                     : "Use your own API key instead of Apple Intelligence. The key stays in Keychain if you turn this off.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if enabled {
+                    Picker("Provider", selection: $providerRaw) {
+                        ForEach(LLMProvider.allCases) { option in
+                            Text(option.title).tag(option.rawValue)
+                        }
+                    }
+                    LLMAPIKeyField(text: $apiKey)
+                        .frame(maxWidth: .infinity, minHeight: 22)
+                    keyStatus(llmStatus, line: statusLine) {
+                        scheduleLLMVerify(apiKey, delay: false)
+                    }
+                    if llmStatus == .connected, !availableModels.isEmpty {
+                        Picker("Model", selection: $selectedModel) {
+                            ForEach(availableModels, id: \.self) { id in
+                                Text(id).tag(id)
+                            }
+                        }
+                        .accessibilityLabel(provider == .claude ? "Anthropic model" : "OpenAI model")
+                        Text("Used for Enhance and Ask.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section("Bring Your Own Transcription") {
+                Toggle("Use your own key", isOn: $transcriptionEnabled)
+                Text(transcriptionEnabled
+                     ? "Live transcription uses OpenAI instead of on-device speech. Turning this off keeps the key in Keychain."
+                     : "Use your own API key instead of on-device speech. The key stays in Keychain if you turn this off.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if transcriptionEnabled {
+                    if showTranscriptionKeyField {
+                        LLMAPIKeyField(
+                            text: $transcriptionAPIKey,
+                            focusTick: transcriptionKeyFocusTick,
+                            onEndEditing: { isEditingTranscriptionKey = false }
+                        )
+                        .frame(maxWidth: .infinity, minHeight: 22)
+                    } else {
+                        Text("Using your OpenAI key from Keychain.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Button("Use a different key") {
+                            isEditingTranscriptionKey = true
+                            transcriptionKeyFocusTick += 1
+                        }
+                    }
+                    keyStatus(transcriptionStatus, line: transcriptionStatusLine) {
+                        scheduleTranscriptionVerify(delay: false)
+                    }
+                    if transcriptionStatus == .connected, !transcriptionModels.isEmpty {
+                        Picker("Model", selection: $selectedTranscriptionModel) {
+                            ForEach(transcriptionModels, id: \.self) { id in
+                                Text(id).tag(id)
+                            }
+                        }
+                        .accessibilityLabel("Transcription model")
+                        Text("Used for live transcription.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section("Saved Keys") {
+                Text("Turning a toggle off keeps the key in Keychain. Remove from Mac deletes it from Keychain here. It does not revoke the key at OpenAI or Anthropic.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if storedKeyRows.isEmpty {
+                    Text("None stored yet.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(storedKeyRows) { row in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(row.title)
+                            Text(row.usedFor)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button("Remove from Mac") { removeStoredKey(row) }
+                            .help("Deletes this key from Keychain on this Mac. Does not revoke it at OpenAI or Anthropic.")
+                            .accessibilityLabel("Remove \(row.title) key from Keychain")
+                            .accessibilityHint("Does not revoke the key at OpenAI or Anthropic.")
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    @ViewBuilder
+    private func keyStatus(_ status: LLMKeyStatus, line: String, retry: @escaping () -> Void) -> some View {
+        switch status {
+        case .idle:
+            EmptyView()
+        case .checking:
+            Text("Checking key")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        case .connected:
+            Label("Connected", systemImage: "checkmark.circle.fill")
+        case .rejected, .unreachable:
+            Text(line)
+                .font(.callout)
+                .foregroundStyle(.red)
+            Button("Try Again", action: retry)
         }
     }
 

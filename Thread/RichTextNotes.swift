@@ -74,7 +74,25 @@ enum MarkdownNotes {
 
     // MARK: Markdown -> attributed
 
+    private static let attributedCache: NSCache<NSString, NSAttributedString> = {
+        let cache = NSCache<NSString, NSAttributedString>()
+        cache.countLimit = 16
+        return cache
+    }()
+
+    static func cachedAttributed(_ markdown: String) -> NSAttributedString? {
+        attributedCache.object(forKey: markdown as NSString)
+    }
+
     static func attributed(from markdown: String) -> NSAttributedString {
+        let key = markdown as NSString
+        if let cached = attributedCache.object(forKey: key) { return cached }
+        let built = renderAttributed(markdown)
+        attributedCache.setObject(built, forKey: key)
+        return built
+    }
+
+    private static func renderAttributed(_ markdown: String) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let lines = markdown.components(separatedBy: "\n")
         for (index, line) in lines.enumerated() {
@@ -890,6 +908,9 @@ struct RichTextEditor: NSViewRepresentable {
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
         scroll.automaticallyAdjustsContentInsets = false
+        // The letters use this inset. A scroll-view content inset does not move them.
+        // Width 20 matches the title's trailing margin. The saved note adds the rest
+        // of the 24pt leading margin around the editor.
         scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: bottomInset, right: 0)
 
         let textView = NotesTextView()
@@ -900,7 +921,9 @@ struct RichTextEditor: NSViewRepresentable {
         textView.drawsBackground = false
         textView.font = MarkdownNotes.bodyFont()
         textView.textColor = .labelColor
-        textView.textContainerInset = NSSize(width: 12, height: 16)
+        textView.insertionPointColor = Self.caretColor(for: textView)
+        textView.textContainerInset = NSSize(width: 20, height: 16)
+        textView.textContainer?.lineFragmentPadding = 0
         textView.autoresizingMask = [.width]
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
@@ -908,29 +931,54 @@ struct RichTextEditor: NSViewRepresentable {
         textView.typingAttributes = [.font: MarkdownNotes.bodyFont(),
                                      .foregroundColor: NSColor.labelColor]
 
-        textView.textStorage?.setAttributedString(MarkdownNotes.attributed(from: markdown))
+        context.coordinator.isApplying = true
+        textView.textStorage?.setAttributedString(MarkdownNotes.cachedAttributed(markdown)
+                                                    ?? NSAttributedString())
+        context.coordinator.isApplying = false
         textView.enhanceProvider = onEnhanceBlock
         context.coordinator.lastMarkdown = markdown
         context.coordinator.textView = textView
 
         scroll.documentView = textView
+        if MarkdownNotes.cachedAttributed(markdown) == nil {
+            Self.replaceText(markdown, in: textView, coordinator: context.coordinator)
+        }
 
         if autofocus {
-            DispatchQueue.main.async { [weak textView] in
-                guard let textView, let window = textView.window else { return }
-                window.makeFirstResponder(textView)
-                let end = (textView.string as NSString).length
-                textView.setSelectedRange(NSRange(location: end, length: 0))
-            }
+            context.coordinator.pendingFocus = true
         }
         return scroll
     }
 
+    /// White on a dark page, where the system caret disappears into the glass.
+    private static func caretColor(for textView: NSTextView) -> NSColor {
+        let match = textView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+        return match == .darkAqua ? .white : .textColor
+    }
+
+    private static func focus(_ textView: NSTextView, attempts: Int = 8) {
+        DispatchQueue.main.async {
+            textView.insertionPointColor = caretColor(for: textView)
+            guard let window = textView.window else {
+                if attempts > 0 { focus(textView, attempts: attempts - 1) }
+                return
+            }
+            window.makeFirstResponder(textView)
+            let end = (textView.string as NSString).length
+            textView.setSelectedRange(NSRange(location: end, length: 0))
+        }
+    }
+
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        if scroll.contentInsets.bottom != bottomInset {
+        if scroll.contentInsets.bottom != bottomInset || scroll.contentInsets.left != 0 {
             scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: bottomInset, right: 0)
         }
         guard let textView = context.coordinator.textView else { return }
+        textView.insertionPointColor = Self.caretColor(for: textView)
+        if autofocus, context.coordinator.pendingFocus {
+            context.coordinator.pendingFocus = false
+            Self.focus(textView)
+        }
         // Refresh the hook so it captures the host's latest state (transcript etc.).
         textView.enhanceProvider = onEnhanceBlock
         // Only reset when the model changed from the outside (e.g. switching
@@ -939,22 +987,52 @@ struct RichTextEditor: NSViewRepresentable {
         // An external change (e.g. switching notes) supersedes any in-flight
         // block enhance; abandon it cleanly before replacing the content.
         if textView.isEnhancingBlock { textView.cancelEnhance() }
-        let selected = textView.selectedRange()
-        textView.textStorage?.setAttributedString(MarkdownNotes.attributed(from: markdown))
         context.coordinator.lastMarkdown = markdown
-        if selected.location <= (textView.string as NSString).length {
-            textView.setSelectedRange(selected)
+        Self.replaceText(markdown, in: textView, coordinator: context.coordinator)
+    }
+
+    /// Styled text is built off the click, and reused when the note is opened again.
+    /// A newer click or a keystroke drops a render that is still in flight.
+    private static func replaceText(_ markdown: String, in textView: NSTextView, coordinator: Coordinator) {
+        coordinator.applyGeneration += 1
+        let generation = coordinator.applyGeneration
+        if let cached = MarkdownNotes.cachedAttributed(markdown) {
+            assign(cached, to: textView, coordinator: coordinator)
+            return
         }
+        assign(NSAttributedString(), to: textView, coordinator: coordinator)
+        Task.detached(priority: .userInitiated) {
+            let rendered = MarkdownNotes.attributed(from: markdown)
+            await MainActor.run {
+                guard coordinator.applyGeneration == generation else { return }
+                assign(rendered, to: textView, coordinator: coordinator)
+            }
+        }
+    }
+
+    /// Programmatic replaces must not round-trip through the editor's change
+    /// handler, which would save the half-written note and cancel this render.
+    private static func assign(_ string: NSAttributedString, to textView: NSTextView, coordinator: Coordinator) {
+        coordinator.isApplying = true
+        textView.textStorage?.setAttributedString(string)
+        coordinator.isApplying = false
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        textView.enclosingScrollView?.contentView.scroll(to: .zero)
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         let parent: RichTextEditor
         weak var textView: NotesTextView?
         var lastMarkdown = ""
+        var pendingFocus = false
+        var applyGeneration = 0
+        var isApplying = false
 
         init(_ parent: RichTextEditor) { self.parent = parent }
 
         func textDidChange(_ notification: Notification) {
+            if isApplying { return }
+            applyGeneration += 1
             guard let textView, let storage = textView.textStorage else { return }
             // While a block is streaming, the storage holds greyed, half-finished
             // text — don't push it to the binding or persist it. The final commit

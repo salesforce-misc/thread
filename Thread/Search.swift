@@ -275,10 +275,12 @@ struct SearchResultRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 4) {
-                Image(systemName: "folder")
-                    .imageScale(.small)
-                Text(result.folderName)
-                Text("·")
+                if !result.folderName.isEmpty {
+                    Image(systemName: "folder")
+                        .imageScale(.small)
+                    Text(result.folderName)
+                    Text("·")
+                }
                 Text(result.date.formatted(date: .abbreviated, time: .omitted))
             }
             .font(.caption2)

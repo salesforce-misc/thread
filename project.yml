@@ -26,8 +26,8 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.0.02"
-    CURRENT_PROJECT_VERSION: "102"
+    MARKETING_VERSION: "1.0.22"
+    CURRENT_PROJECT_VERSION: "122"
     GENERATE_INFOPLIST_FILE: NO
 targets:
   Thread:

@@ -44,19 +44,36 @@ final class MicrophoneTranscriptionGate: @unchecked Sendable {
 
     func process(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
-        let current = decision
-        if current == .hold,
-           heldDuration < maximumHeldDuration,
-           let copy = Self.copy(buffer) {
-            heldBuffers.append(copy)
-            heldDuration += TimeInterval(copy.frameLength)
-                / copy.format.sampleRate
+        if decision == .suppress {
+            lock.unlock()
+            return
+        }
+        if decision == .hold {
+            if heldDuration < maximumHeldDuration, let copy = Self.copy(buffer) {
+                heldBuffers.append(copy)
+                heldDuration += TimeInterval(copy.frameLength) / copy.format.sampleRate
+                lock.unlock()
+                return
+            }
+            // The mute check is still running. Keeping this pause any longer
+            // drops the rest of the recording, which is what left the note empty.
+            let batch = heldBuffers
+            heldBuffers.removeAll(keepingCapacity: true)
+            heldDuration = 0
+            decision = .allow
+            lock.unlock()
+            for held in batch { feed(held) }
+            feed(buffer)
+            return
         }
         lock.unlock()
+        feed(buffer)
+    }
 
-        if current == .allow {
-            feed(buffer)
-        }
+    var isSuppressing: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return decision == .suppress
     }
 
     func setDecision(_ value: Decision) {
@@ -193,6 +210,9 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
     private var nextScan = DispatchTime.now()
     private var meetingPresent = false
     private var activeProvider: Provider?
+    /// Chrome, Safari, or Firefox, when the locked call is a Meet in that browser.
+    /// Looking at Thread re-reads only this browser.
+    private var lockedMeetBrowser: String?
     private var zoomTabSignature: String?
     private var teamsTabSignature: String?
     private var lastKnownMuted: Bool?
@@ -201,6 +221,23 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
     private var lastScanAt: DispatchTime?
     private var holdGeneration = 0
     private var holdTimedOut = false
+    private var preparedBrowsers: Set<pid_t> = []
+    /// Firefox mute runs off the queue that pauses the microphone. A walk of
+    /// that page on the pause queue used to finish after the recording ended.
+    private let firefoxQueue = DispatchQueue(label: "com.thread.firefox-mute", qos: .utility)
+    private var firefoxScanQueued = false
+    private var firefoxPrepared: Set<pid_t> = []
+    /// The latest mute answer from the Meet page itself.
+    private var pageMuted: Bool?
+    private var pageAt: Date?
+    private var pageReadQueued = false
+    #if DEBUG
+    /// Meet's own mute flag, posted by the Chrome extension. Fresh reports win
+    /// over the accessibility guess.
+    private var extensionMuted: Bool?
+    private var extensionAt: Date?
+    private var extensionBridge: MeetMuteBridge?
+    #endif
 
     #if DEBUG
     private let logger = Logger(
@@ -224,6 +261,18 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
             guard let self else { return }
             recordingActive = true
             holdTimedOut = false
+            schedulePageMuteRead()
+            if applyFreshPageMute() { return }
+            if applyFreshExtensionMute() { return }
+
+            // A note by itself is not a call. Don't reuse a mute decision, and
+            // don't pause the mic, unless a meeting app is the one in front.
+            if !Self.meetingAppIsFront {
+                currentDecision = .allow
+                gate.setDecision(.allow)
+                clearMeeting()
+                return
+            }
 
             if let lastScanAt,
                DispatchTime.now().uptimeNanoseconds
@@ -240,6 +289,7 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
             gate.setDecision(.hold)
             scheduleHoldTimeout()
             scanChrome()
+            scheduleFirefoxMuteScan()
         }
     }
 
@@ -265,7 +315,82 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
         }
     }
 
+    /// Meet's own mute flag, read from the page a few times a second.
+    /// A fresh answer wins over the accessibility guess.
+    private func applyFreshPageMute() -> Bool {
+        guard recordingActive,
+              let pageMuted,
+              let pageAt,
+              Date().timeIntervalSince(pageAt) < 2.5 else { return false }
+        meetingPresent = true
+        activeProvider = .googleMeet
+        lastKnownMuted = pageMuted
+        applyDecision(pageMuted ? .suppress : .allow, state: "meet-page")
+        return true
+    }
+
+    private func schedulePageMuteRead() {
+        guard recordingActive, !pageReadQueued else { return }
+        guard !NSRunningApplication.runningApplications(
+            withBundleIdentifier: "com.google.Chrome"
+        ).isEmpty else { return }
+        pageReadQueued = true
+        ChromeMeetMuteScript.read { [weak self] answer in
+            self?.queue.async {
+                guard let self else { return }
+                self.pageReadQueued = false
+                guard self.recordingActive else { return }
+                switch answer {
+                case .muted:
+                    self.pageMuted = true
+                    self.pageAt = Date()
+                case .open:
+                    self.pageMuted = false
+                    self.pageAt = Date()
+                case .missing, .failed:
+                    break
+                }
+                _ = self.applyFreshPageMute()
+            }
+        }
+    }
+
+    /// The extension's mute flag, when it has reported in the last few seconds.
+    /// Accessibility scans must not turn the microphone back on over this.
+    private func applyFreshExtensionMute() -> Bool {
+        #if DEBUG
+        guard recordingActive,
+              let extensionMuted,
+              let extensionAt,
+              Date().timeIntervalSince(extensionAt) < 2.5 else { return false }
+        meetingPresent = true
+        activeProvider = .googleMeet
+        lastKnownMuted = extensionMuted
+        applyDecision(extensionMuted ? .suppress : .allow, state: "meet-extension")
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    private func startExtensionBridge() {
+        #if DEBUG
+        guard extensionBridge == nil else { return }
+        let bridge = MeetMuteBridge { [weak self] muted in
+            self?.queue.async {
+                guard let self else { return }
+                self.extensionMuted = muted
+                self.extensionAt = Date()
+                _ = self.applyFreshExtensionMute()
+            }
+        }
+        extensionBridge = bridge
+        bridge.start()
+        #endif
+    }
+
     private func startOnQueue() {
+        startExtensionBridge()
         guard timer == nil else { return }
         nextScan = .now()
         let source = DispatchSource.makeTimerSource(queue: queue)
@@ -316,6 +441,8 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
             NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let trackedAppIsFrontmost =
             frontmostBundleID == "com.google.Chrome"
+            || frontmostBundleID == "com.apple.Safari"
+            || frontmostBundleID == "org.mozilla.firefox"
             || frontmostBundleID == "us.zoom.xos"
             || frontmostBundleID == "com.microsoft.teams2"
         let delay: DispatchTimeInterval
@@ -328,41 +455,202 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
         }
         nextScan = now + delay
         scanChrome()
+        if recordingActive { scheduleFirefoxMuteScan() }
+    }
+
+    private static var meetingAppIsFront: Bool {
+        switch NSWorkspace.shared.frontmostApplication?.bundleIdentifier {
+        case "com.google.Chrome", "com.apple.Safari", "org.mozilla.firefox",
+             "us.zoom.xos", "com.microsoft.teams2":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Reads Firefox's Meet mic button without touching the queue that pauses
+    /// the microphone. One clear label updates mute. No label leaves the mic alone.
+    private func scheduleFirefoxMuteScan() {
+        guard recordingActive, !firefoxScanQueued else { return }
+        // A Meet left open in Firefox must not override the mute button in Chrome.
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        guard front == "org.mozilla.firefox" else { return }
+        firefoxScanQueued = true
+        firefoxQueue.async { [weak self] in
+            let muted = self?.firefoxMuteState()
+            self?.queue.async { [weak self] in
+                guard let self else { return }
+                self.firefoxScanQueued = false
+                guard self.recordingActive, let muted else { return }
+                if self.applyFreshPageMute() { return }
+                if self.applyFreshExtensionMute() { return }
+                self.updateKnownState(.googleMeet, muted: muted, meetBrowser: "org.mozilla.firefox")
+            }
+        }
+    }
+
+    private func firefoxMuteState() -> Bool? {
+        guard AXIsProcessTrusted() else { return nil }
+        guard let running = NSRunningApplication
+            .runningApplications(withBundleIdentifier: "org.mozilla.firefox").first else { return nil }
+        let app = AXUIElementCreateApplication(running.processIdentifier)
+        if firefoxPrepared.insert(running.processIdentifier).inserted {
+            AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
+        let focused = elementAttribute(app, kAXFocusedWindowAttribute as String)
+        let windows = focused.map { [$0] } ?? elementArrayAttribute(app, kAXWindowsAttribute as String)
+        var seenMuted: Bool?
+        for window in windows {
+            guard let muted = firefoxMute(in: window) else { continue }
+            if let seenMuted, seenMuted != muted { return nil }
+            seenMuted = muted
+        }
+        return seenMuted
+    }
+
+    /// Stops at the first Meet mic label. The page itself is not fully walked.
+    private func firefoxMute(in root: AXUIElement) -> Bool? {
+        var pending: [(AXUIElement, Int)] = [(root, 0)]
+        var index = 0
+        while index < pending.count, index < 800 {
+            let (element, depth) = pending[index]
+            index += 1
+            let role = stringAttribute(element, kAXRoleAttribute as String)
+            if role == "AXButton" || role == "AXToggleButton" || role == "AXCheckBox" {
+                let description = stringAttribute(element, kAXDescriptionAttribute as String)
+                let title = stringAttribute(element, kAXTitleAttribute as String)
+                if let muted = googleMuted(element, description: description, title: title) {
+                    return muted
+                }
+            }
+            guard depth < 14 else { continue }
+            pending.append(contentsOf: elementArrayAttribute(element, kAXChildrenAttribute as String).map {
+                ($0, depth + 1)
+            })
+        }
+        return nil
+    }
+
+    /// Chrome and Safari windows. Before a meeting is known, the focused window
+    /// is enough. Safari needs the same accessibility hint Chrome gets, or its
+    /// Meet controls stay out of the tree.
+    private func browserWindows(bundleID: String) -> [AXUIElement] {
+        guard let running = NSRunningApplication.runningApplications(
+            withBundleIdentifier: bundleID
+        ).first else { return [] }
+        let app = AXUIElementCreateApplication(running.processIdentifier)
+        // Once per process. Repeating this, especially the enhanced-UI flag,
+        // makes Safari rebuild its page tree and the microphone goes quiet.
+        if !preparedBrowsers.contains(running.processIdentifier) {
+            AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            preparedBrowsers.insert(running.processIdentifier)
+        }
+        let allWindows = elementArrayAttribute(app, kAXWindowsAttribute as String)
+        let focused = elementAttribute(app, kAXFocusedWindowAttribute as String)
+        if !meetingPresent, let focused { return [focused] }
+        if !allWindows.isEmpty { return allWindows }
+        if let focused { return [focused] }
+        return []
+    }
+
+    /// `true` when the button is offering to turn the microphone on.
+    /// The English sentence wins. The icon name is the same in every language:
+    /// `mic_off` is muted, `mic` is open.
+    private func googleMuted(
+        _ element: AXUIElement,
+        description: String?,
+        title: String?
+    ) -> Bool? {
+        func match(_ raw: String?) -> Bool? {
+            let label = (raw ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            guard !label.isEmpty else { return nil }
+            if label.contains("turn off microphone") { return false }
+            if label.contains("turn on microphone") { return true }
+            return nil
+        }
+        if let found = match(description) ?? match(title) { return found }
+        return micIconMuted(in: element)
+    }
+
+    /// The Meet mic icon's own name. Exact, so "microphone" and a muted tile do not count.
+    private func micIconMuted(in root: AXUIElement) -> Bool? {
+        var queue: [(AXUIElement, Int)] = [(root, 0)]
+        var index = 0
+        var sawOpen = false
+        while index < queue.count, index < 40 {
+            let (element, depth) = queue[index]
+            index += 1
+            for attribute in [
+                kAXValueAttribute as String,
+                kAXTitleAttribute as String,
+                kAXDescriptionAttribute as String
+            ] {
+                let text = (stringAttribute(element, attribute) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if text == "mic_off" { return true }
+                if text == "mic" { sawOpen = true }
+            }
+            guard depth < 6 else { continue }
+            for child in elementArrayAttribute(element, kAXChildrenAttribute as String) {
+                queue.append((child, depth + 1))
+            }
+        }
+        return sawOpen ? false : nil
+    }
+
+    private func controlBlob(
+        _ element: AXUIElement,
+        description: String?,
+        title: String?
+    ) -> String {
+        var parts = [description, title].compactMap { $0 }
+        if let help = stringAttribute(element, "AXHelp") { parts.append(help) }
+        if let value = stringAttribute(element, kAXValueAttribute as String) { parts.append(value) }
+        return parts
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
     }
 
     private func scanChrome() {
         defer { lastScanAt = .now() }
+        if recordingActive { schedulePageMuteRead() }
+        if applyFreshPageMute() { return }
+        if applyFreshExtensionMute() { return }
         guard AXIsProcessTrusted() else {
             clearMeeting()
             return
         }
 
         var results: [WindowResult] = []
-        if let chrome = NSRunningApplication.runningApplications(
-            withBundleIdentifier: "com.google.Chrome"
-        ).first {
-            let app = AXUIElementCreateApplication(chrome.processIdentifier)
-            let allWindows = elementArrayAttribute(
-                app,
-                kAXWindowsAttribute as String
-            )
-            let focused = elementAttribute(
-                app,
-                kAXFocusedWindowAttribute as String
-            )
-            let windows: [AXUIElement]
-            if !meetingPresent, let focused {
-                // Before a meeting is known, Chrome's focused window is enough
-                // to discover one and avoids walking every idle browser window.
-                windows = [focused]
-            } else if !allWindows.isEmpty {
-                windows = allWindows
-            } else if let focused {
-                windows = [focused]
-            } else {
-                windows = []
+        // The browser in front is the call. A Safari or Firefox tab left open
+        // from another test must not make Chrome's Meet look ambiguous.
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let bundles: [String]
+        switch front {
+        case "com.google.Chrome": bundles = ["com.google.Chrome"]
+        case "com.apple.Safari": bundles = ["com.apple.Safari"]
+        case "org.mozilla.firefox": bundles = []
+        default:
+            // The note is not a meeting app. A call already locked stays locked,
+            // and only that app is read again. Anything else in front still
+            // means this recording is not that call.
+            if Self.isThreadApp(front) {
+                keepLockedMeetingWhileThreadIsFront()
+                return
             }
-            results = windows.map(scanWindow)
+            if !Self.meetingAppIsFront {
+                clearMeeting()
+                return
+            }
+            bundles = ["com.google.Chrome", "com.apple.Safari"]
+        }
+        if bundles.isEmpty { return }
+        for bundleID in bundles {
+            results.append(contentsOf: browserWindows(bundleID: bundleID).map { scanWindow($0) })
         }
 
         let zoomDesktop = scanZoomDesktop()
@@ -405,6 +693,20 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
             || (activeProvider == .teamsWeb && matchingTeamsWebTab)
         let zoomDesktopPresent = zoomDesktop.isPresent
         let teamsDesktopPresent = teamsDesktop.isPresent
+
+        // The Teams or Zoom app is in a call and its own Mic button is clear.
+        // A leftover Meet or Zoom tab must not keep the microphone open.
+        if teamsDesktop.muteStates.count == 1, let muted = teamsDesktop.muteStates.first {
+            updateKnownState(.teamsDesktop, muted: muted)
+            return
+        }
+        if zoomDesktop.meetingHostCount <= 1,
+           zoomDesktop.muteStates.count == 1,
+           let muted = zoomDesktop.muteStates.first {
+            updateKnownState(.zoomDesktop, muted: muted)
+            return
+        }
+
         let providerCount = [
             googlePresent,
             zoomWebPresent,
@@ -429,8 +731,9 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
             return
         }
 
+        let meetBrowser = (front == "com.google.Chrome" || front == "com.apple.Safari") ? front : nil
         if let muted = googleStates.first {
-            updateKnownState(.googleMeet, muted: muted)
+            updateKnownState(.googleMeet, muted: muted, meetBrowser: meetBrowser)
         } else if let muted = zoomStates.first {
             updateKnownState(
                 .zoomWeb,
@@ -495,24 +798,110 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
                 lastKnownMuted == true ? .suppress : .allow,
                 state: "teams-desktop-background"
             )
+        } else if googlePresent, googleStates.isEmpty {
+            // The Meet tab is there, but the mic button was not readable.
+            // A mute we already saw stays muted. The call audio is separate.
+            meetingPresent = true
+            activeProvider = .googleMeet
+            if let meetBrowser { lockedMeetBrowser = meetBrowser }
+            applyDecision(
+                lastKnownMuted == true ? .suppress : .allow,
+                state: "google-unseen-mute"
+            )
         } else if googlePresent
                     || zoomWebPresent
                     || teamsWebPresent
                     || zoomDesktopPresent
                     || teamsDesktopPresent {
             markUnknown()
+        } else if keepMuteWhileMeetingTabRemains() {
+            return
         } else {
             clearMeeting()
         }
 
     }
 
+    /// Thread is in front. Keep the call already chosen, and do not look at a
+    /// second app. A background tab still cannot start mute follow.
+    private func keepLockedMeetingWhileThreadIsFront() {
+        guard let activeProvider else { return }
+        switch activeProvider {
+        case .googleMeet:
+            guard let browser = lockedMeetBrowser else { return }
+            if browser == "org.mozilla.firefox" { return }
+            guard browser == "com.google.Chrome" || browser == "com.apple.Safari" else { return }
+            let results = browserWindows(bundleID: browser).map { scanWindow($0) }
+            let googleTabs = results.reduce(0) { $0 + $1.googleMeetTabCount }
+            let googleStates = results.reduce(into: Set<Bool>()) {
+                $0.formUnion($1.googleMuteStates)
+            }
+            if googleTabs > 1 || googleStates.count > 1 {
+                markAmbiguous()
+                return
+            }
+            if let muted = googleStates.first {
+                updateKnownState(.googleMeet, muted: muted, meetBrowser: browser)
+            } else if googleTabs == 1 {
+                meetingPresent = true
+                applyDecision(
+                    lastKnownMuted == true ? .suppress : .allow,
+                    state: "google-background"
+                )
+            } else if !keepMuteWhileMeetingTabRemains() {
+                clearMeeting()
+            }
+        case .zoomDesktop:
+            let zoom = scanZoomDesktop()
+            if zoom.meetingHostCount <= 1,
+               zoom.muteStates.count == 1,
+               let muted = zoom.muteStates.first {
+                updateKnownState(.zoomDesktop, muted: muted)
+            } else if zoom.isPresent {
+                meetingPresent = true
+                applyDecision(
+                    lastKnownMuted == true ? .suppress : .allow,
+                    state: "zoom-desktop-background"
+                )
+            } else {
+                clearMeeting()
+            }
+        case .teamsDesktop:
+            let teams = scanTeamsDesktop()
+            if teams.meetingWindowCount <= 1,
+               teams.muteStates.count == 1,
+               let muted = teams.muteStates.first {
+                updateKnownState(.teamsDesktop, muted: muted)
+            } else if teams.isPresent {
+                meetingPresent = true
+                applyDecision(
+                    lastKnownMuted == true ? .suppress : .allow,
+                    state: "teams-desktop-background"
+                )
+            } else {
+                clearMeeting()
+            }
+        case .zoomWeb, .teamsWeb:
+            return
+        }
+    }
+
+    private static func isThreadApp(_ bundleID: String?) -> Bool {
+        bundleID == "com.thread.app" || bundleID == "com.thread.app.dev"
+    }
+
     private func updateKnownState(
         _ provider: Provider,
         muted: Bool,
-        browserSignature: String? = nil
+        browserSignature: String? = nil,
+        meetBrowser: String? = nil
     ) {
         activeProvider = provider
+        if provider == .googleMeet {
+            if let meetBrowser { lockedMeetBrowser = meetBrowser }
+        } else {
+            lockedMeetBrowser = nil
+        }
         zoomTabSignature =
             provider == .zoomWeb ? browserSignature : nil
         teamsTabSignature =
@@ -543,6 +932,7 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
     private func markAmbiguous() {
         meetingPresent = true
         activeProvider = nil
+        lockedMeetBrowser = nil
         zoomTabSignature = nil
         teamsTabSignature = nil
         lastKnownMuted = nil
@@ -552,14 +942,14 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
     private func markUnknown() {
         meetingPresent = true
         activeProvider = nil
+        lockedMeetBrowser = nil
         zoomTabSignature = nil
         teamsTabSignature = nil
         lastKnownMuted = nil
         applyDecision(.hold, state: "unknown")
     }
 
-    private func scanWindow(_ root: AXUIElement) -> WindowResult {
-        let maximumNodes = 2_500
+    private func scanWindow(_ root: AXUIElement, maximumNodes: Int = 2_500) -> WindowResult {
         var result = WindowResult()
         var queue: [(AXUIElement, Int)] = [(root, 0)]
         var index = 0
@@ -582,21 +972,17 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
             )
             let title = stringAttribute(element, kAXTitleAttribute as String)
 
-            if role == "AXButton" {
-                let normalizedDescription = description?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .lowercased()
-                switch normalizedDescription {
-                case "turn on microphone":
-                    result.googleMuteStates.insert(true)
-                case "turn off microphone":
-                    result.googleMuteStates.insert(false)
-                case "unmute my microphone", "join audio":
+            if role == "AXButton" || role == "AXToggleButton" || role == "AXCheckBox" {
+                // Description, then title. Help text can mention both actions and
+                // would mark an open microphone as muted.
+                if let muted = googleMuted(element, description: description, title: title) {
+                    result.googleMuteStates.insert(muted)
+                }
+                let blob = controlBlob(element, description: description, title: title)
+                if blob.contains("unmute my microphone") || blob == "join audio" {
                     result.zoomMuteStates.insert(true)
-                case "mute my microphone":
+                } else if blob.contains("mute my microphone") {
                     result.zoomMuteStates.insert(false)
-                default:
-                    break
                 }
 
                 // Teams' self-mute control exposes the action that clicking it
@@ -604,12 +990,12 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
                 // when no Unmute control exists because participant controls
                 // can also expose Mute actions.
                 if isTeamsSelfMuteAction(
-                    normalizedDescription,
+                    blob,
                     action: "unmute"
                 ) {
                     result.foundTeamsUnmuteControl = true
                 } else if isTeamsSelfMuteAction(
-                    normalizedDescription,
+                    blob,
                     action: "mute"
                 ) {
                     result.foundTeamsMuteControl = true
@@ -688,6 +1074,57 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
         return result
     }
 
+    /// The Teams toolbar button is labeled Mic. The action, mute or unmute, is
+    /// often on the description, the title, or the help text rather than the word Mic.
+    private func teamsControlText(_ element: AXUIElement) -> String {
+        var parts: [String] = []
+        for attribute in [
+            kAXDescriptionAttribute as String,
+            kAXTitleAttribute as String,
+            kAXValueAttribute as String,
+            "AXHelp"
+        ] {
+            if let text = stringAttribute(element, attribute) {
+                parts.append(text)
+            }
+        }
+        for child in elementArrayAttribute(element, kAXChildrenAttribute as String) {
+            for attribute in [
+                kAXDescriptionAttribute as String,
+                kAXTitleAttribute as String,
+                kAXValueAttribute as String
+            ] {
+                if let text = stringAttribute(child, attribute) {
+                    parts.append(text)
+                }
+            }
+        }
+        return parts
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    /// The button offers to unmute, so the microphone is currently muted.
+    private func teamsMicIsMuted(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        if text.contains("unmute") { return true }
+        return text.contains("mic is off")
+            || text.contains("microphone is off")
+            || text.contains("turn on mic")
+            || text.contains("turn mic on")
+    }
+
+    /// The button offers to mute, so the microphone is currently open.
+    private func teamsMicIsOpen(_ text: String) -> Bool {
+        guard !text.isEmpty, !teamsMicIsMuted(text) else { return false }
+        if text.contains("mute") { return true }
+        return text.contains("mic is on")
+            || text.contains("microphone is on")
+            || text.contains("turn off mic")
+            || text.contains("turn mic off")
+    }
+
     private func isTeamsSelfMuteAction(
         _ description: String?,
         action: String
@@ -736,17 +1173,15 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
             let app = AXUIElementCreateApplication(
                 runningApp.processIdentifier
             )
+            AXUIElementSetAttributeValue(
+                app,
+                "AXManualAccessibility" as CFString,
+                kCFBooleanTrue
+            )
             let windows = elementArrayAttribute(
                 app,
                 kAXWindowsAttribute as String
             )
-            guard windows.count > 1
-                    || activeProvider == .teamsDesktop else {
-                continue
-            }
-            if activeProvider == .teamsDesktop, windows.count > 1 {
-                result.meetingWindowCount = 1
-            }
             for window in windows {
                 let windowResult = scanTeamsDesktopWindow(in: window)
                 if windowResult.isMeetingWindow {
@@ -787,33 +1222,23 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
                 element,
                 kAXRoleAttribute as String
             ) == "AXButton" {
-                let description = stringAttribute(
-                    element,
-                    kAXDescriptionAttribute as String
-                )?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .lowercased()
-                if isTeamsSelfMuteAction(
-                    description,
-                    action: "unmute"
-                ) {
+                let description = teamsControlText(element)
+                if teamsMicIsMuted(description) {
                     foundUnmuteControl = true
-                } else if isTeamsSelfMuteAction(
-                    description,
-                    action: "mute"
-                ) {
+                } else if teamsMicIsOpen(description) {
                     foundMuteControl = true
                 }
                 if description == "leave"
-                    || description?.hasPrefix("leave (") == true
+                    || description.hasPrefix("leave")
+                    || description.contains(" hang up")
                     || description == "hang up"
-                    || description == "end call" {
+                    || description == "end call"
+                    || description.hasPrefix("end call") {
                     foundLeaveControl = true
                 }
             }
 
-            if foundLeaveControl
-                && (foundUnmuteControl || foundMuteControl) {
+            if foundUnmuteControl || foundMuteControl {
                 break
             }
             guard depth < 28 else { continue }
@@ -824,17 +1249,13 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
                 queue.append((child, depth + 1))
             }
         }
-        let isMeetingWindow =
-            foundLeaveControl
-            && (foundUnmuteControl || foundMuteControl)
         var states: Set<Bool> = []
-        if isMeetingWindow {
-            if foundUnmuteControl {
-                states.insert(true)
-            } else if foundMuteControl {
-                states.insert(false)
-            }
+        if foundUnmuteControl {
+            states.insert(true)
+        } else if foundMuteControl {
+            states.insert(false)
         }
+        let isMeetingWindow = foundLeaveControl || !states.isEmpty
         return (isMeetingWindow, states)
     }
 
@@ -920,9 +1341,35 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
         return states
     }
 
+    /// The mute button left the visible page, but the meeting tab is still open.
+    /// Keep the last muted or unmuted answer instead of turning the mic back on.
+    private func keepMuteWhileMeetingTabRemains() -> Bool {
+        guard recordingActive, let activeProvider, let lastKnownMuted else { return false }
+        let snippets: [String]
+        switch activeProvider {
+        case .googleMeet:
+            snippets = ["meet.google.com"]
+        case .teamsWeb:
+            snippets = ["teams.microsoft", "teams.live"]
+        case .zoomWeb:
+            snippets = ["zoom.us/"]
+        default:
+            return false
+        }
+        switch MeetingDetector.chromeTabState(matching: snippets) {
+        case .present, .unknown:
+            meetingPresent = true
+            applyDecision(lastKnownMuted ? .suppress : .allow, state: "tab-still-open")
+            return true
+        case .absent:
+            return false
+        }
+    }
+
     private func clearMeeting() {
         meetingPresent = false
         activeProvider = nil
+        lockedMeetBrowser = nil
         zoomTabSignature = nil
         teamsTabSignature = nil
         lastKnownMuted = nil
@@ -1017,5 +1464,81 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
         if let string = value as? String { return string }
         if let number = value as? NSNumber { return number.stringValue }
         return nil
+    }
+}
+
+/// Asks the Meet tab whether its own microphone button is muted.
+/// Chrome runs the script only when Allow JavaScript from Apple Events is on.
+private final class ChromeMeetMuteScript: @unchecked Sendable {
+    enum Answer {
+        case muted
+        case open
+        case missing
+        case failed
+    }
+
+    static let shared = ChromeMeetMuteScript()
+
+    /// One lookup on the mic button. No walk of the page.
+    private static let javaScript =
+        "(function(){var list=document.querySelectorAll('[data-is-muted]');" +
+        "for(var i=0;i<list.length;i++){var b=list[i];" +
+        "var blob=(b.getAttribute('aria-label')||'')+'\\n'+(b.innerText||'');" +
+        "if(/\\bmic_off\\b/.test(blob)||/(^|\\n)mic(\\n|$)/.test(blob)||/microphone/i.test(blob)){" +
+        "return b.getAttribute('data-is-muted')==='true'?'muted':'open';}}" +
+        "return 'missing';})()"
+
+    private var script: NSAppleScript?
+
+    static func read(completion: @escaping @Sendable (Answer) -> Void) {
+        shared.readOnMain(completion: completion)
+    }
+
+    private func readOnMain(completion: @escaping @Sendable (Answer) -> Void) {
+        let run = { [self] in
+            if script == nil {
+                script = NSAppleScript(source: """
+                tell application "Google Chrome"
+                    if (count of windows) is 0 then return "missing"
+                    set t to active tab of front window
+                    try
+                        set u to URL of t
+                    on error
+                        return "missing"
+                    end try
+                    if u does not contain "meet.google.com/" then return "missing"
+                    try
+                        return execute t javascript "\(Self.javaScript)"
+                    on error
+                        return "failed"
+                    end try
+                end tell
+                """)
+            }
+            var errorInfo: NSDictionary?
+            let result = script?.executeAndReturnError(&errorInfo)
+            if errorInfo != nil {
+                completion(.failed)
+                return
+            }
+            let tokens = (result?.stringValue ?? "")
+                .split(separator: "\n")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { $0 == "muted" || $0 == "open" }
+            if tokens.isEmpty {
+                completion(.missing)
+                return
+            }
+            if tokens.contains("muted"), tokens.contains("open") {
+                completion(.failed)
+                return
+            }
+            completion(tokens[0] == "muted" ? .muted : .open)
+        }
+        if Thread.isMainThread {
+            run()
+        } else {
+            DispatchQueue.main.async(execute: run)
+        }
     }
 }

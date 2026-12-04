@@ -46,10 +46,39 @@ struct GlossaryCandidate: Identifiable, Hashable {
 @MainActor
 final class Glossary: ObservableObject {
     @Published private(set) var terms: [GlossaryTerm] = []
+    /// Words dictation deletes. Not applied to a meeting transcript.
+    @Published private(set) var fillers: [String] = []
+    /// Off keeps the list and stops removing the words.
+    @Published private(set) var fillersEnabled = true
+
+    static let defaultFillers = [
+        "um", "uh", "er", "ah", "eh", "umm", "uhh", "err", "ahh", "ehh",
+        "hmm", "hm", "mm", "mmm", "erm", "urm", "ugh"
+    ]
+    private static let previousDefaultFillers = ["um", "uh", "erm"]
 
     private let fileURL: URL
     private let dismissalsURL: URL
     private var dismissals: [String: Set<String>] = [:]
+
+    /// Off leaves heard words unchanged. A missing setting stays on.
+    static var isEnabled: Bool {
+        guard MeetingLanguageSetting.isEnglish else { return false }
+        if UserDefaults.standard.object(forKey: AppSettings.glossaryEnabledKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: AppSettings.glossaryEnabledKey)
+    }
+
+    /// Off leaves a meeting transcript as it was heard. A missing setting stays on.
+    /// A language other than English leaves it off.
+    static var meetingsEnabled: Bool {
+        guard MeetingLanguageSetting.isEnglish else { return false }
+        if UserDefaults.standard.object(forKey: AppSettings.meetingGlossaryEnabledKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: AppSettings.meetingGlossaryEnabledKey)
+    }
 
     init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory,
@@ -61,6 +90,65 @@ final class Glossary: ObservableObject {
         dismissalsURL = base.appendingPathComponent("glossary-dismissals.json")
         load()
         loadDismissals()
+        loadFillers()
+    }
+
+    private let fillersKey = "glossary.fillers"
+    private let fillersEnabledKey = "glossary.fillersEnabled"
+
+    private func loadFillers() {
+        if UserDefaults.standard.object(forKey: fillersKey) == nil {
+            fillers = Self.defaultFillers
+            persistFillers()
+        } else {
+            let saved = UserDefaults.standard.stringArray(forKey: fillersKey) ?? []
+            if saved.map({ $0.lowercased() }) == Self.previousDefaultFillers {
+                fillers = Self.defaultFillers
+                persistFillers()
+            } else {
+                fillers = saved
+            }
+        }
+        if UserDefaults.standard.object(forKey: fillersEnabledKey) == nil {
+            fillersEnabled = true
+        } else {
+            fillersEnabled = UserDefaults.standard.bool(forKey: fillersEnabledKey)
+        }
+    }
+
+    private func persistFillers() {
+        UserDefaults.standard.set(fillers, forKey: fillersKey)
+    }
+
+    func setFillersEnabled(_ enabled: Bool) {
+        fillersEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: fillersEnabledKey)
+    }
+
+    func addFiller(_ word: String) {
+        let cleaned = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        guard !fillers.contains(where: { $0.caseInsensitiveEquals(cleaned) }) else { return }
+        fillers.append(cleaned)
+        persistFillers()
+    }
+
+    func removeFiller(_ word: String) {
+        fillers.removeAll { $0.caseInsensitiveEquals(word) }
+        persistFillers()
+    }
+
+    /// Drops saved filler words from a dictation line. Whole word, any case.
+    func stripFillers(from text: String) -> String {
+        guard MeetingLanguageSetting.isEnglish, fillersEnabled, !fillers.isEmpty else { return text }
+        var out = text
+        for word in fillers {
+            out = Glossary.replaceWholeWord(word, with: "", in: out)
+        }
+        out = out.replacingOccurrences(of: #" {2,}"#, with: " ", options: .regularExpression)
+        out = out.replacingOccurrences(of: #" +([,.;!?])"#, with: "$1", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"^[,.\s]+"#, with: "", options: .regularExpression)
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     // MARK: Persistence
@@ -137,6 +225,17 @@ final class Glossary: ObservableObject {
     /// Applies every saved term's variants to `text`, rewriting mis-heard
     /// spellings to their canonical form (whole-word, case-insensitive).
     func correct(_ text: String) -> String {
+        guard Self.isEnabled else { return text }
+        return applyingTerms(to: text)
+    }
+
+    /// Same replacement as dictation, gated by the meeting switch.
+    func correctMeeting(_ text: String, extraLanguageIDs: [String] = []) -> String {
+        guard extraLanguageIDs.isEmpty, Self.meetingsEnabled else { return text }
+        return applyingTerms(to: text)
+    }
+
+    private func applyingTerms(to text: String) -> String {
         var out = text
         for term in terms {
             for variant in term.variants {
@@ -146,10 +245,56 @@ final class Glossary: ObservableObject {
         return out
     }
 
+    /// Exact variants first, then a word that merely sounds like a saved term.
+    /// When `learn` is set, that new hearing is stored so the next one is exact.
+    func hear(_ text: String, learn: Bool) -> String {
+        guard Self.isEnabled else { return text }
+        var out = correct(text)
+        var taught: [(variant: String, canonical: String)] = []
+        for token in Phonetics.words(in: out) {
+            guard let canonical = phoneticCanonical(for: token) else { continue }
+            out = Glossary.replaceWholeWord(token, with: canonical, in: out)
+            taught.append((token, canonical))
+        }
+        if learn {
+            for pair in taught where !pair.variant.caseInsensitiveEquals(pair.canonical) {
+                accept(GlossaryCandidate(
+                    canonical: pair.canonical,
+                    variant: pair.variant,
+                    count: 1,
+                    contexts: []
+                ))
+            }
+        }
+        return out
+    }
+
+    /// One saved term whose sound matches `word`, or nil when none or several do.
+    private func phoneticCanonical(for word: String) -> String? {
+        guard word.count >= 4, Phonetics.isNameLike(word), !Phonetics.isCommonWord(word) else {
+            return nil
+        }
+        var hits: [String] = []
+        for term in terms {
+            let targets = [term.canonical] + term.variants
+            let sounds = targets.contains { target in
+                Phonetics.significantWords(in: target).contains { part in
+                    Phonetics.matches(word, part)
+                }
+            }
+            if sounds { hits.append(term.canonical) }
+        }
+        let unique = Set(hits.map { $0.lowercased() })
+        guard unique.count == 1 else { return nil }
+        return hits.first { $0.lowercased() == unique.first }
+    }
+
     /// Detects *new* candidate corrections by comparing the user's notes
     /// (canonical spellings) against the transcript (mis-hearings), skipping any
     /// already covered by the saved glossary.
-    func detectCandidates(notes: String, transcript: String, noteURL: URL? = nil) -> [GlossaryCandidate] {
+    func detectCandidates(notes: String, transcript: String, noteURL: URL? = nil,
+                          extraLanguageIDs: [String] = []) -> [GlossaryCandidate] {
+        guard extraLanguageIDs.isEmpty, Self.meetingsEnabled else { return [] }
         let known = Set(terms.flatMap { term in
             ([term.canonical] + term.variants).map { $0.lowercased() }
         })

@@ -1094,7 +1094,6 @@ final class MeetAccessibilityProbe: @unchecked Sendable {
         }
         t = t.trimmingCharacters(in: .whitespacesAndNewlines)
         guard t.count >= 2, t.count <= 40 else { return false }
-        guard t.rangeOfCharacter(from: .decimalDigits) == nil else { return false }
         guard t.rangeOfCharacter(from: .letters) != nil else { return false }
         let lower = t.lowercased()
         let controls = [

@@ -17,6 +17,7 @@
 
 import SwiftUI
 import AppKit
+import ObjectiveC
 
 enum AppEnvironment {
     #if DEBUG
@@ -35,6 +36,20 @@ enum AppSettings {
     static let defaultSessionNamingTemplate = "Session {date} {time}"
     // Whether the Liquid Glass notch overlay hugging the MacBook notch is shown.
     static let notchEnabledKey = "notch.enabled"
+    /// How Meeting Starting and Meeting Detected appear: "notch" or "badge".
+    static let notificationStyleKey = "notification.style"
+
+    static var usesBadge: Bool {
+        switch UserDefaults.standard.string(forKey: notificationStyleKey) {
+        case "notch": return false
+        case "badge": return true
+        default: return !UserDefaults.standard.bool(forKey: notchEnabledKey)
+        }
+    }
+    /// Hide the line while speech is still being recognized. Bubbles appear when finished.
+    static let transcriptFinalOnlyKey = "transcript.finalOnly"
+    /// Each finished stretch is its own bubble, even when the same person continues.
+    static let transcriptBreakLinesKey = "transcript.breakLines"
     // Experimental: label transcript turns with on-screen speaker names read from
     // the meeting window. Off by default; needs Accessibility permission.
     static let speakerNamesKey = "speakerNames.enabled"
@@ -57,6 +72,53 @@ enum AppSettings {
     static let bringYourOwnTranscriptionEnabledKey = "stt.bringYourOwn.enabled"
     static let transcriptionModelKey = "stt.bringYourOwn.model"
     static let defaultTranscriptionModel = "gpt-4o-mini-transcribe"
+    /// Saved terms keep correcting the transcript. Missing means on, so a
+    /// glossary people already taught is not silently switched off.
+    static let glossaryEnabledKey = "glossary.enabled"
+    /// Saved terms correct a meeting transcript. Missing means on, separate
+    /// from the dictation switch.
+    static let meetingGlossaryEnabledKey = "meeting.glossary"
+    /// Extra spoken languages last chosen in the globe. A new note starts here.
+    /// The note file itself keeps the set for that note.
+    static let noteExtraLanguagesKey = "note.extraLanguages"
+    /// How often a recording reads the meeting window for who is speaking.
+    /// Missing means Standard, the rate Thread already used.
+    static let speakerIdentificationKey = "speakerIdentification.rate"
+    /// The final dictation line may become sentences, bullets, or a mix.
+    /// Missing means on.
+    static let dictationAutoFormatKey = "dictation.autoFormat"
+}
+
+/// How often speaker identification looks at the meeting window.
+enum SpeakerIdentificationRate: String, CaseIterable, Identifiable {
+    case high
+    case standard
+    case low
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .high: return "High"
+        case .standard: return "Standard"
+        case .low: return "Low"
+        }
+    }
+
+    /// Milliseconds between looks. Each look is the same. A shorter gap attaches
+    /// a name sooner and can catch a short reply. A longer gap is lighter.
+    var intervalMS: Int {
+        switch self {
+        case .high: return 100
+        case .standard: return 300
+        case .low: return 1000
+        }
+    }
+
+    static var current: SpeakerIdentificationRate {
+        let raw = UserDefaults.standard.string(forKey: AppSettings.speakerIdentificationKey) ?? ""
+        return SpeakerIdentificationRate(rawValue: raw) ?? .standard
+    }
 }
 
 /// Whether Thread follows the system light/dark setting or pins itself to one.
@@ -120,17 +182,17 @@ enum AppAppearance {
 
 /// Geometry of the detail-side panel, measured off AppKit's own sidebar panel so
 /// the two read as a matched pair. The sidebar insets itself and exposes no API to
-/// ask, hence the constants: an 8.5pt window margin and a 15pt radius, both of
+/// ask, hence the constants: a 4.25pt window margin and a 15pt radius, both of
 /// which the sidebar's edges fit to within half a point.
 enum DetailPanel {
     static let radius: CGFloat = 15
     /// Measured from the detail column's leading edge, which already starts where
     /// the sidebar's panel ends — so one margin here puts a gutter between the two
     /// panels equal to the window's outer margin.
-    static let leading: CGFloat = 8.5
-    static let trailing: CGFloat = 8.5
-    static let top: CGFloat = 8
-    static let bottom: CGFloat = 8
+    static let leading: CGFloat = 4.25
+    static let trailing: CGFloat = 4.25
+    static let top: CGFloat = 4
+    static let bottom: CGFloat = 4
     /// Width of the docked trailing column, matching the sidebar's so the note in
     /// the middle takes whatever is left between two columns of equal weight.
     static let columnWidth: CGFloat = 248
@@ -143,6 +205,13 @@ enum DetailPanel {
         EdgeInsets(top: top, leading: leading, bottom: bottom, trailing: trailing)
     }
 
+    /// The sidebar card. The note already leaves `leading` between the split and
+    /// its own panel, so the sidebar's right edge sits on the split and the gutter
+    /// stays one margin. The outer corners inset like the note's.
+    static var sidebarInsets: EdgeInsets {
+        EdgeInsets(top: top, leading: leading, bottom: bottom, trailing: 0)
+    }
+
 
     /// Drawn *over* the full-bleed page backdrop rather than replacing it, which is
     /// how AppKit treats the sidebar: without a backdrop underneath, the panel's
@@ -152,12 +221,17 @@ enum DetailPanel {
     @ViewBuilder
     static var surface: some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        if AppAppearance.liquidGlass {
-            shape
-                // Tuned by measuring mean luminance either side of the gutter until
-                // the panel matched the sidebar's, which AppKit draws considerably
-                // more opaque than the Clear page backdrop.
-                .fill(Color(nsColor: .windowBackgroundColor).opacity(0.6))
+        let light = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) != .darkAqua
+        if light {
+            // The sidebar card is white. The same sidebar material on this panel
+            // reads gray, so light mode uses a near-white base instead.
+            shape.fill(Color(white: 0.985))
+        } else if AppAppearance.liquidGlass {
+            // Same sidebar material AppKit uses for the list, plus the clear
+            // Liquid Glass highlight. An extra window-background fill here was
+            // what made this panel a darker color than the sidebar.
+            VisualEffectView(material: .sidebar)
+                .clipShape(shape)
                 .glassEffect(.clear, in: .rect(cornerRadius: radius))
         } else {
             shape.fill(Color(nsColor: .windowBackgroundColor).opacity(0.22))
@@ -170,7 +244,7 @@ extension View {
     /// choices remain glass: Clear reveals more of the desktop, while Tinted
     /// adds a stronger adaptive scrim for contrast.
     @ViewBuilder
-    func pageGlassBackground() -> some View {
+    func pageGlassBackground(safeEdges: Edge.Set = .all) -> some View {
         if AppAppearance.liquidGlass {
             background {
                 VisualEffectView(material: .underWindowBackground)
@@ -180,13 +254,13 @@ extension View {
                     // NSVisualEffectView supplies the desktop blur; the clear
                     // glass layer adds Liquid Glass highlights and refraction.
                     .glassEffect(.clear, in: .rect(cornerRadius: 18))
-                    .ignoresSafeArea()
+                    .ignoresSafeArea(edges: safeEdges)
             }
         } else {
             background {
                 VisualEffectView(material: .sidebar)
                     .overlay(Color(nsColor: .windowBackgroundColor).opacity(0.68))
-                    .ignoresSafeArea()
+                    .ignoresSafeArea(edges: safeEdges)
             }
         }
     }
@@ -198,11 +272,12 @@ extension View {
     ///
     /// Pass `inset: false` for the compact window, where there is no sidebar panel
     /// to pair with and a floating card would just strand the content.
+    /// The rounded card only. The liquid-glass page behind it is drawn once, on
+    /// the detail column, so a docked Tasks card shares that same backdrop and
+    /// the same outer margin instead of bringing a second sheet.
     @ViewBuilder
     func detailPanelBackground(inset: Bool = true) -> some View {
-        if !inset {
-            pageGlassBackground()
-        } else {
+        if inset {
             background {
                 DetailPanel.surface
                     .padding(DetailPanel.insets)
@@ -212,7 +287,41 @@ extension View {
                     // either would slide this panel underneath it, out of sight.
                     .ignoresSafeArea(edges: [.top, .bottom])
             }
-            .pageGlassBackground()
+        } else {
+            self
+        }
+    }
+
+    /// The sidebar as a rounded card, matching the note. The page backdrop stays
+    /// full-bleed behind the margin. The list is clipped to the card so a row
+    /// cannot draw through the corner. Compact leaves the column full-bleed.
+    @ViewBuilder
+    func sidebarCard(active: Bool) -> some View {
+        if active {
+            sidebarCard()
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    private func sidebarCard() -> some View {
+        mask {
+            RoundedRectangle(cornerRadius: DetailPanel.radius, style: .continuous)
+                .padding(DetailPanel.sidebarInsets)
+                .ignoresSafeArea(edges: [.top, .bottom, .leading])
+        }
+        .background {
+            Group {
+                if NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                    DetailPanel.surface
+                } else {
+                    RoundedRectangle(cornerRadius: DetailPanel.radius, style: .continuous)
+                        .fill(Color.white)
+                }
+            }
+            .padding(DetailPanel.sidebarInsets)
+            .ignoresSafeArea(edges: [.top, .bottom, .leading])
         }
     }
 
@@ -286,10 +395,10 @@ struct WindowConfigurator: NSViewRepresentable {
         window.styleMask.insert(.fullSizeContentView)
         window.isOpaque = false
         window.backgroundColor = .clear
-        window.minSize = NSSize(width: 220, height: 420)
-        // Don't let macOS restore a stale frame; WindowSizer owns the width.
+        // Don't let macOS restore a stale frame; WindowSizer owns the size.
         window.isRestorable = false
         disableSplitViewAutosave(in: window)
+        Self.disableSplitViewAnimation(in: window)
         // Keep the traffic lights even when the toolbar is hidden (compact idle).
         window.standardWindowButton(.closeButton)?.isHidden = false
         window.standardWindowButton(.miniaturizeButton)?.isHidden = false
@@ -306,7 +415,7 @@ struct WindowConfigurator: NSViewRepresentable {
     /// AppKit autosaves the split divider into user defaults, and that saved width
     /// outranks the column width set in code — a plain `navigationSplitViewColumnWidth`
     /// is simply ignored once a value exists. This window switches between a 300pt
-    /// compact rail and a 1000pt expanded layout but gets one shared divider, so the
+    /// compact rail and an A4 page but gets one shared divider, so the
     /// remembered width is always wrong for whichever mode didn't write it. Dropping
     /// the autosave leaves the widths deterministic; dragging still works for the
     /// session, it just isn't persisted across launches.
@@ -321,6 +430,32 @@ struct WindowConfigurator: NSViewRepresentable {
         where key.hasPrefix("NSSplitView Subview Frames") {
             defaults.removeObject(forKey: key)
         }
+    }
+
+    /// The sidebar toggle collapses an NSSplitViewItem with a slide. Clearing that
+    /// animation makes the column appear and disappear in place.
+    static func disableSplitViewAnimation(in window: NSWindow) {
+        guard let content = window.contentView else { return }
+        var root = content
+        while let parent = root.superview { root = parent }
+        func walk(_ view: NSView) {
+            if let split = view as? NSSplitView {
+                let off = NSNull()
+                split.animations = [
+                    "frame": off,
+                    "bounds": off,
+                    "position": off,
+                    "subviews": off,
+                ]
+                if let controller = split.delegate as? NSSplitViewController {
+                    for item in controller.splitViewItems {
+                        item.animations = ["collapsed": off]
+                    }
+                }
+            }
+            for subview in view.subviews { walk(subview) }
+        }
+        walk(root)
     }
 }
 
@@ -342,75 +477,215 @@ private extension NSView {
 /// layouts, anchored at its top-left corner. Width always tracks the layout;
 /// height only when the caller asks for one, so the height the user dragged
 /// survives wherever the layout doesn't depend on it.
-/// Clears the bezel AppKit draws behind the system's sidebar-toggle toolbar item.
-/// Under Clear glass the rest of that run is bare, so once the sidebar collapses and
-/// the run slides over the note, the toggle reads as a dark circle beside two loose
-/// glyphs.
+/// Clears the glass disc AppKit draws behind the system's sidebar-toggle toolbar item.
+///
+/// The item's own `view` is nil — AppKit builds the button later, inside the title
+/// bar — so a single pass during the first SwiftUI update never sees it. The
+/// stripper view retries once the window exists, and again on later layouts,
+/// because collapsing the sidebar rebuilds the item.
 ///
 /// Reached through AppKit because the item belongs to the system: SwiftUI's
 /// `sharedBackgroundVisibility` only governs items we declare, and substituting our own
 /// toggle costs the run its layout — AppKit evicts it into the window's overflow menu
 /// and squeezes the sidebar column to ~160pt.
 struct SidebarToggleBezel: NSViewRepresentable {
-    /// False leaves the bezel alone; Tinted glass keeps its pills.
+    /// Kept so a visibility change re-runs the strip after AppKit rebuilds the item.
     var hidden: Bool
-    /// Here so collapsing re-runs the update: AppKit remakes the item around then.
     var visibility: NavigationSplitViewVisibility
 
-    func makeNSView(context: Context) -> NSView { NSView() }
+    func makeNSView(context: Context) -> NSView { SidebarToggleStripper() }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async { [weak nsView] in
-            guard let toolbar = nsView?.window?.toolbar else { return }
+        _ = hidden
+        _ = visibility
+        (nsView as? SidebarToggleStripper)?.schedule()
+    }
+
+    /// The glass plate is a private subview of `NSGlassEffectView`. Hiding that
+    /// plate leaves the sidebar glyph in place.
+    static func strip(in window: NSWindow?) {
+        guard let window else { return }
+        if let toolbar = window.toolbar {
             for item in toolbar.items
             where item.itemIdentifier.rawValue.localizedCaseInsensitiveContains("sidebar") {
-                item.isBordered = !hidden
-                let button = item.view as? NSButton
-                    ?? item.view?.firstDescendant(ofType: NSButton.self)
-                guard let button else { continue }
-                button.isBordered = !hidden
-                button.wantsLayer = true
-                if hidden { button.layer?.backgroundColor = nil }
+                item.isBordered = false
+            }
+        }
+        var root = window.contentView
+        while let parent = root?.superview { root = parent }
+        guard let root else { return }
+        for button in root.descendants(ofType: NSButton.self) where button.isSidebarToggle {
+            button.isBordered = false
+            button.wantsLayer = true
+            button.layer?.backgroundColor = nil
+            button.layer?.cornerRadius = 0
+            var node = button.superview
+            while let current = node, current !== window.contentView {
+                if let glass = current as? NSGlassEffectView, glass.bounds.width < 120 {
+                    glass.hideGlassPlate()
+                }
+                for subview in current.subviews where subview !== button && !button.isDescendant(of: subview) {
+                    let name = String(describing: type(of: subview))
+                    let plate = name.localizedCaseInsensitiveContains("glass")
+                        || name.localizedCaseInsensitiveContains("bezel")
+                        || name.localizedCaseInsensitiveContains("background")
+                        || name.localizedCaseInsensitiveContains("effect")
+                    if plate, subview.bounds.width < 120 {
+                        subview.isHidden = true
+                    }
+                }
+                node = current.superview
             }
         }
     }
 }
 
+private final class SidebarToggleStripper: NSView {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        schedule()
+    }
+
+    override func layout() {
+        super.layout()
+        SidebarToggleBezel.strip(in: window)
+    }
+
+    func schedule() {
+        SidebarToggleBezel.strip(in: window)
+        if let window { WindowConfigurator.disableSplitViewAnimation(in: window) }
+        for delay in [0.05, 0.2, 0.6] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                SidebarToggleBezel.strip(in: self?.window)
+                if let window = self?.window {
+                    WindowConfigurator.disableSplitViewAnimation(in: window)
+                }
+            }
+        }
+    }
+}
+
+private extension NSButton {
+    var isSidebarToggle: Bool {
+        let imageName = image?.name() ?? ""
+        let label = (accessibilityLabel() ?? "") + " " + (toolTip ?? "")
+        let actionName = action.map { String(describing: $0) } ?? ""
+        let haystack = "\(imageName) \(label) \(actionName)"
+        return haystack.localizedCaseInsensitiveContains("sidebar")
+    }
+}
+
+private extension NSGlassEffectView {
+    func hideGlassPlate() {
+        style = .clear
+        tintColor = .clear
+        cornerRadius = 0
+        guard let ivar = class_getInstanceVariable(NSGlassEffectView.self, "_effectsViewIfExists"),
+              let plate = object_getIvar(self, ivar) as? NSView else { return }
+        plate.isHidden = true
+        plate.alphaValue = 0
+    }
+}
+
+private extension NSView {
+    func descendants<T: NSView>(ofType type: T.Type) -> [T] {
+        var found: [T] = []
+        if let match = self as? T { found.append(match) }
+        for subview in subviews {
+            found.append(contentsOf: subview.descendants(ofType: type))
+        }
+        return found
+    }
+}
+
 struct WindowSizer: NSViewRepresentable {
+    /// Idle rail. Tall enough for the sidebar and the glass button column.
+    static let compactWidth: CGFloat = 300
+    static let compactHeight: CGFloat = 560
+    /// The working window, Home included. Roughly the size the window was
+    /// dragged to on the 14-inch MacBook: a near-square page, not the old rail.
+    static let pageWidth: CGFloat = 800
+    static let pageHeight: CGFloat = 800
+
     var targetWidth: CGFloat
     /// `nil` leaves the height as the user left it.
     var targetHeight: CGFloat?
+    /// Used when `targetHeight` is nil. Applied only while the window is still
+    /// the compact height, so opening a session starts as a page and a later
+    /// drag is kept.
+    var pageHeight: CGFloat? = nil
 
-    /// The window and the views inside it have to move on one clock. They used to run
-    /// at 0.28 and 0.2 respectively, so the layout settled while the window was still
-    /// growing and the compact→expanded switch read as two separate lurches.
-    static let duration: Double = 0.26
+    /// Setup and Tasks still ease. The window itself does not: animating an 800pt
+    /// page lays the whole split view out on every frame, which reads as a stall.
+    static let duration: Double = 0.16
     static var contentAnimation: Animation { .easeInOut(duration: duration) }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSView { NSView() }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async { [weak nsView] in
-            guard let window = nsView?.window else { return }
+        let box = context.coordinator
+        box.view = nsView
+        let changed = box.targetWidth != targetWidth
+            || box.targetHeight != targetHeight
+            || box.pageHeight != pageHeight
+        box.targetWidth = targetWidth
+        box.targetHeight = targetHeight
+        box.pageHeight = pageHeight
+        guard changed else { return }
+        // One apply, on the next turn, reading the latest size. A second pass
+        // after the old animation restarted the grow and made opening a note lag.
+        DispatchQueue.main.async { box.apply() }
+    }
+
+    final class Coordinator {
+        weak var view: NSView?
+        var targetWidth: CGFloat = -1
+        var targetHeight: CGFloat?
+        var pageHeight: CGFloat?
+
+        func apply() {
+            guard let window = view?.window else { return }
             var frame = window.frame
-            frame.size.width = targetWidth // origin.x unchanged -> left edge fixed
-            if let targetHeight {
-                // Cocoa frames grow upward from the origin, so the origin has to
-                // move by the delta or the title bar slides instead of staying put.
-                frame.origin.y -= targetHeight - frame.size.height
-                frame.size.height = targetHeight
+            frame.size.width = targetWidth
+            if let nextHeight = targetHeight ?? pageHeightIfCompact(frame.height) {
+                frame.origin.y -= nextHeight - frame.size.height
+                frame.size.height = nextHeight
+            }
+            frame = WindowSizer.fitted(frame, on: window.screen ?? NSScreen.main)
+            // Lower the minimum before shrinking, or the compact rail can't be reached.
+            if frame.width < window.minSize.width {
+                window.minSize = NSSize(width: frame.width, height: 420)
             }
             guard abs(frame.width - window.frame.width) > 1
-                    || abs(frame.height - window.frame.height) > 1 else { return }
-            // Animate via Core Animation (window.animator) rather than
-            // setFrame(animate: true): the latter runs a synchronous run-loop
-            // that stalls input, this stays smooth and non-blocking.
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = Self.duration
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                ctx.allowsImplicitAnimation = true
-                window.animator().setFrame(frame, display: true)
+                    || abs(frame.height - window.frame.height) > 1 else {
+                window.minSize = NSSize(width: frame.width, height: 420)
+                return
             }
+            window.setFrame(frame, display: true)
+            window.minSize = NSSize(width: frame.width, height: 420)
         }
+
+        /// The short rail is 560pt. Growing that into the page is the default;
+        /// any other height is one the user chose.
+        private func pageHeightIfCompact(_ height: CGFloat) -> CGFloat? {
+            guard let pageHeight, abs(height - WindowSizer.compactHeight) < 2 else { return nil }
+            return pageHeight
+        }
+    }
+
+    /// Pulls a frame back inside the visible screen so a taller page doesn't
+    /// land under the Dock or the menu bar.
+    private static func fitted(_ frame: NSRect, on screen: NSScreen?) -> NSRect {
+        guard let visible = screen?.visibleFrame else { return frame }
+        var frame = frame
+        if frame.width > visible.width { frame.size.width = visible.width }
+        if frame.height > visible.height { frame.size.height = visible.height }
+        if frame.maxX > visible.maxX { frame.origin.x -= frame.maxX - visible.maxX }
+        if frame.minX < visible.minX { frame.origin.x = visible.minX }
+        if frame.maxY > visible.maxY { frame.origin.y -= frame.maxY - visible.maxY }
+        if frame.minY < visible.minY { frame.origin.y = visible.minY }
+        return frame
     }
 }

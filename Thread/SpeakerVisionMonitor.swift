@@ -20,6 +20,7 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 import OSLog
+import ScreenCaptureKit
 
 /// How a speaking-marker rectangle is resolved to a participant name.
 enum SpeakerMatch {
@@ -99,14 +100,14 @@ enum MeetingApp: CaseIterable {
             return ["frwhdur", "f578s74", "f4mjgsl", "f1xul6tz", "fj20gam",
                     "f3ve9t9", "vdi-frame-occlusion"]
         case .zoom:
-            // Zoom is the exception: it toggles nothing per tile, because the
-            // gallery is drawn on a canvas. What it does do in speaker view is
-            // promote the talker to one big frame, so the marker here is a
-            // permanent class and the name inside it is who's speaking. The
-            // consequence is that it keeps naming the last talker through
-            // silence — harmless, since a meeting-side line only exists while
-            // meeting audio is playing, and the timeline votes per line anyway.
-            return ["speaker-active-container__video-frame"]
+            // Chrome Zoom marks the person it is highlighting. Speaker view
+            // uses the large frame. Gallery uses the active thumbnail, or a
+            // small speaking icon on that tile. The name is on the same tile.
+            return ["speaker-active-container__video-frame",
+                    "speaker-active-container__wrap",
+                    "speaker-bar-container__video-frame--active",
+                    "participants-icon__voip-speaking-icon",
+                    "audio-voip-active-icon"]
         }
     }
 
@@ -290,7 +291,6 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.thread.speaker-vision", qos: .utility)
     private var timer: DispatchSourceTimer?
     private var running = false
-    private let intervalMS = 300
 
     /// Max distance (px) from a marker's bottom-left corner to its name label to
     /// accept the match; rejects cross-tile matches when a name is pruned.
@@ -304,6 +304,17 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
 
     func start() {
         queue.async { [weak self] in self?.startOnQueue() }
+    }
+
+    /// Reschedules the look timer if a recording is already running. Names
+    /// already collected stay. The next Start picks the rate up on its own.
+    func applyRate() {
+        queue.async { [weak self] in
+            guard let self, self.running else { return }
+            self.timer?.cancel()
+            self.timer = nil
+            self.startOnQueue()
+        }
     }
 
     func stop() {
@@ -328,10 +339,12 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
     private func startOnQueue() {
         guard timer == nil else { return }
         running = true
+        let intervalMS = SpeakerIdentificationRate.current.intervalMS
+        let leewayMS = max(20, intervalMS / 5)
         let source = DispatchSource.makeTimerSource(queue: queue)
-        source.schedule(deadline: .now() + .milliseconds(300),
+        source.schedule(deadline: .now() + .milliseconds(intervalMS),
                         repeating: .milliseconds(intervalMS),
-                        leeway: .milliseconds(80))
+                        leeway: .milliseconds(leewayMS))
         source.setEventHandler { [weak self] in self?.scan(manual: false) }
         timer = source
         source.resume()
@@ -344,6 +357,21 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
         guard AXIsProcessTrusted() else {
             #if DEBUG
             if manual { logger.info("SV(ax): accessibility permission not granted") }
+            #endif
+            return
+        }
+
+        // The Zoom app knows its own tiles. Prefer it over a browser tab, which
+        // can be a leftover Zoom page and would hide the desktop meeting.
+        if let speaker = zoomDesktopSpeaker() {
+            localNameLock.withLock {
+                detectedProvider = .zoom
+                if detectedLocalName == nil { detectedLocalName = NSFullUserName() }
+            }
+            timeline.add(ActiveSpeakerSample(time: Date(), name: speaker.name,
+                                             confidence: speaker.confidence))
+            #if DEBUG
+            logger.info("SV(ax): [Zoom desktop] \(speaker.name, privacy: .public)")
             #endif
             return
         }
@@ -384,17 +412,6 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
             }
         }
         guard let provider = matched else {
-            // Zoom desktop is native, so there's no web area to find and no
-            // speaking marker anywhere in its tree. Fall back to elimination.
-            if let name = zoomDesktopCandidate() {
-                localNameLock.withLock { detectedProvider = .zoom }
-                timeline.add(ActiveSpeakerSample(time: Date(), name: name,
-                                                 confidence: Self.inferredConfidence))
-                #if DEBUG
-                logger.info("SV(ax): [Zoom desktop] inferred=\(name, privacy: .public)")
-                #endif
-                return
-            }
             #if DEBUG
             if manual { logger.info("SV(ax): no supported meeting web area found") }
             #endif
@@ -446,22 +463,52 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
 
     private static let zoomDesktopBundleID = "us.zoom.xos"
 
-    /// The only remote participant who could be producing the meeting audio right
-    /// now, or nil when that's ambiguous.
-    ///
-    /// Zoom desktop names everyone in the call and reports each one's mute state,
-    /// but never says who is speaking — verified against tile descriptions,
-    /// geometry, ordering, and the full attribute list, with and without the
-    /// screen-reader flag set. Two things can still be said for certain: a muted
-    /// participant isn't the voice we're hearing, and in a two-person call there's
-    /// only one person it can be. When those leave exactly one candidate, that's
-    /// an answer; otherwise we stay quiet, as before.
-    private func zoomDesktopCandidate() -> String? {
-        zoomDesktopSnapshot()?.candidate
+    private struct ZoomDesktopTile {
+        var unmuted: Bool
+        var frame: CGRect
     }
 
+    /// Who the desktop app is highlighting, or the only person who could be
+    /// talking when the border cannot be seen.
+    private func zoomDesktopSpeaker() -> (name: String, confidence: Double)? {
+        guard let snapshot = zoomDesktopSnapshot() else { return nil }
+        // Two people: the meeting audio is the other person. Zoom draws no
+        // green border in that layout.
+        if let only = snapshot.candidate, snapshot.remotes == 1 {
+            return (only, Self.inferredConfidence)
+        }
+        if let outlined = outlinedSpeaker(tiles: snapshot.tiles, mine: snapshot.mine,
+                                         window: snapshot.window, windowID: snapshot.windowID) {
+            return (outlined, 0.9)
+        }
+        if let candidate = snapshot.candidate {
+            return (candidate, Self.inferredConfidence)
+        }
+        return nil
+    }
+
+    /// The tile with Zoom's green speaking border, ignoring your own tile.
+    private func outlinedSpeaker(tiles: [String: ZoomDesktopTile], mine: String,
+                                 window: CGRect, windowID: CGWindowID?) -> String? {
+        guard let windowID, let image = Self.captureZoomWindow(windowID),
+              image.width > 0, window.width > 0 else { return nil }
+        let scale = CGFloat(image.width) / window.width
+        var scores: [(name: String, green: Int)] = []
+        for (name, tile) in tiles where name.caseInsensitiveCompare(mine) != .orderedSame {
+            let count = Self.greenBorderCount(image, tile: tile.frame, window: window, scale: scale)
+            scores.append((name, count))
+        }
+        scores.sort { $0.green > $1.green }
+        guard let best = scores.first, best.green >= 10 else { return nil }
+        let runner = scores.dropFirst().first?.green ?? 0
+        guard best.green > runner * 2 else { return nil }
+        return best.name
+    }
+
+    /// The only remote participant who could be producing the meeting audio right
+    /// now, or nil when that's ambiguous.
     private func zoomDesktopSnapshot()
-    -> (tiles: [String: Bool], mine: String, candidate: String?)? {
+    -> (tiles: [String: ZoomDesktopTile], mine: String, window: CGRect, windowID: CGWindowID?, remotes: Int, candidate: String?)? {
         guard let app = NSRunningApplication
             .runningApplications(withBundleIdentifier: Self.zoomDesktopBundleID).first else {
             return nil
@@ -476,27 +523,38 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
             windows = [focused]
         }
 
-        var tiles: [String: Bool] = [:] // name -> unmuted anywhere
-        for window in windows where Self.isZoomMeetingWindow(window) {
-            Self.collectZoomTiles(window, into: &tiles)
+        var tiles: [String: ZoomDesktopTile] = [:]
+        var meetingWindow: CGRect = .zero
+        for window in windows {
+            var found: [String: ZoomDesktopTile] = [:]
+            let bounds = Self.frame(window) ?? .zero
+            Self.collectZoomTiles(window, windowFrame: bounds, into: &found)
+            guard found.count > tiles.count else { continue }
+            tiles = found
+            meetingWindow = bounds
         }
-        guard !tiles.isEmpty else { return nil }
+        guard !tiles.isEmpty, meetingWindow.width > 0 else { return nil }
+        let windowID = Self.zoomWindowID(pid: app.processIdentifier)
 
         // Your own tile carries your name like anyone else's, so it has to be
         // excluded by name. Failing that the call just looks ambiguous, which
         // costs a label rather than inventing a wrong one.
-        let mine = localName ?? NSFullUserName()
-        let remotes = tiles.filter { $0.key != mine }
+        let account = (localName ?? NSFullUserName())
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let mine = tiles.keys.first {
+            $0.caseInsensitiveCompare(account) == .orderedSame
+        } ?? account
+        let remotes = tiles.filter { $0.key.caseInsensitiveCompare(mine) != .orderedSame }
         let candidate: String?
         if remotes.isEmpty {
             candidate = nil
         } else if remotes.count == 1 {
             candidate = remotes.first?.key
         } else {
-            let unmuted = remotes.filter { $0.value }
+            let unmuted = remotes.filter { $0.value.unmuted }
             candidate = unmuted.count == 1 ? unmuted.first?.key : nil
         }
-        return (tiles, mine, candidate)
+        return (tiles, mine, meetingWindow, windowID, remotes.count, candidate)
     }
 
     #if DEBUG
@@ -515,8 +573,8 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
                 let windows = Self.axElements(element, kAXWindowsAttribute as String)
                 text += "windows=\(windows.count)\n"
                 for window in windows {
-                    var found: [String: Bool] = [:]
-                    Self.collectZoomTiles(window, into: &found)
+                    var found: [String: ZoomDesktopTile] = [:]
+                    Self.collectZoomTiles(window, windowFrame: Self.frame(window) ?? .zero, into: &found)
                     let title = Self.axString(window, kAXTitleAttribute as String) ?? ""
                     let identifier = Self.axString(window, "AXIdentifier") ?? "<none>"
                     text += "  window \"\(title)\" id=\(identifier)"
@@ -527,8 +585,8 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
             }
             if let snapshot = self.zoomDesktopSnapshot() {
                 text += "mine=\"\(snapshot.mine)\"\n"
-                for (name, unmuted) in snapshot.tiles.sorted(by: { $0.key < $1.key }) {
-                    text += "  tile \"\(name)\" \(unmuted ? "unmuted" : "muted")\n"
+                for (name, tile) in snapshot.tiles.sorted(by: { $0.key < $1.key }) {
+                    text += "  tile \"\(name)\" \(tile.unmuted ? "unmuted" : "muted")\n"
                 }
                 text += "candidate=\(snapshot.candidate.map { "\"\($0)\"" } ?? "none")\n"
             } else {
@@ -553,8 +611,11 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
     }
 
     /// Zoom describes each participant tile as "Paul Grant, Computer audio muted,
-    /// Video off", so the name and the audio state come from one string.
-    private static func collectZoomTiles(_ root: AXUIElement, into result: inout [String: Bool]) {
+    /// Video off", so the name and the audio state come from one string. The
+    /// frame is the video box around that label, which is what the green border
+    /// outlines.
+    private static func collectZoomTiles(_ root: AXUIElement, windowFrame: CGRect,
+                                        into result: inout [String: ZoomDesktopTile]) {
         var queue: [(AXUIElement, Int)] = [(root, 0)]
         var index = 0
         while index < queue.count, index < 4_000 {
@@ -565,9 +626,15 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
                 let parts = description.split(separator: ",").map {
                     $0.trimmingCharacters(in: .whitespaces)
                 }
-                if let name = parts.first, !name.isEmpty {
+                if let name = parts.first, !name.isEmpty, let rect = tileFrame(around: element, window: windowFrame) {
                     let unmuted = description.contains("Computer audio unmuted")
-                    result[name] = (result[name] ?? false) || unmuted
+                    let previous = result[name]
+                    if previous == nil || rect.width > previous!.frame.width {
+                        result[name] = ZoomDesktopTile(unmuted: (previous?.unmuted ?? false) || unmuted, frame: rect)
+                    } else if unmuted, var kept = previous {
+                        kept.unmuted = true
+                        result[name] = kept
+                    }
                 }
             }
             guard depth < 40 else { continue }
@@ -575,6 +642,101 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
                 queue.append((child, depth + 1))
             }
         }
+    }
+
+    /// The video box around this name. The smallest box that is big enough to
+    /// be a tile, and not the whole meeting window.
+    private static func tileFrame(around element: AXUIElement, window: CGRect) -> CGRect? {
+        var node: AXUIElement? = element
+        var best: CGRect?
+        for _ in 0..<10 {
+            guard let current = node, let rect = frame(current) else { break }
+            let coversWindow = window.width > 0
+                && rect.width > window.width * 0.9
+                && rect.height > window.height * 0.75
+            if !coversWindow, rect.width >= 80, rect.height >= 64 {
+                if best == nil || rect.width * rect.height < best!.width * best!.height {
+                    best = rect
+                }
+            }
+            node = axElement(current, kAXParentAttribute as String)
+        }
+        return best
+    }
+
+    /// The largest on-screen window belonging to the Zoom app.
+    private static func zoomWindowID(pid: pid_t) -> CGWindowID? {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        var best: CGWindowID?
+        var bestArea: CGFloat = 0
+        for window in info {
+            guard let owner = window[kCGWindowOwnerPID as String] as? Int32, owner == pid else { continue }
+            guard let raw = window[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: raw) else { continue }
+            let area = bounds.width * bounds.height
+            guard area > bestArea, let number = window[kCGWindowNumber as String] as? UInt32 else { continue }
+            bestArea = area
+            best = number
+        }
+        return best
+    }
+
+    /// One picture of the Zoom meeting window. Nil when screen recording is off.
+    private static func captureZoomWindow(_ id: CGWindowID) -> CGImage? {
+        let gate = DispatchSemaphore(value: 0)
+        var shot: CGImage?
+        Task {
+            defer { gate.signal() }
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+                  let window = content.windows.first(where: { $0.windowID == id }) else { return }
+            let filter = SCContentFilter(desktopIndependentWindow: window)
+            let config = SCStreamConfiguration()
+            config.width = max(1, Int(window.frame.width))
+            config.height = max(1, Int(window.frame.height))
+            config.showsCursor = false
+            shot = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        }
+            _ = gate.wait(timeout: .now() + 0.8)
+        return shot
+    }
+
+    /// How many samples along a tile's edge are Zoom's speaking green.
+    private static func greenBorderCount(_ image: CGImage, tile: CGRect, window: CGRect, scale: CGFloat) -> Int {
+        guard let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data) else { return 0 }
+        let width = image.width
+        let height = image.height
+        let rowBytes = image.bytesPerRow
+        let channels = max(image.bitsPerPixel / 8, 4)
+        let left = Int(((tile.minX - window.minX) * scale).rounded()) - 6
+        let top = Int(((tile.minY - window.minY) * scale).rounded()) - 6
+        let right = Int(((tile.maxX - window.minX) * scale).rounded()) + 6
+        let bottom = Int(((tile.maxY - window.minY) * scale).rounded()) + 6
+        guard right - left > 16, bottom - top > 16 else { return 0 }
+        var green = 0
+        let steps = 36
+        for step in 0..<steps {
+            let x = left + (right - left) * step / max(steps - 1, 1)
+            let y = top + (bottom - top) * step / max(steps - 1, 1)
+            for inset in 0..<8 {
+                if isZoomGreen(bytes, x: x, y: top + inset, width: width, height: height, rowBytes: rowBytes, channels: channels) { green += 1 }
+                if isZoomGreen(bytes, x: x, y: bottom - inset, width: width, height: height, rowBytes: rowBytes, channels: channels) { green += 1 }
+                if isZoomGreen(bytes, x: left + inset, y: y, width: width, height: height, rowBytes: rowBytes, channels: channels) { green += 1 }
+                if isZoomGreen(bytes, x: right - inset, y: y, width: width, height: height, rowBytes: rowBytes, channels: channels) { green += 1 }
+            }
+        }
+        return green
+    }
+
+    private static func isZoomGreen(_ bytes: UnsafePointer<UInt8>, x: Int, y: Int,
+                                   width: Int, height: Int, rowBytes: Int, channels: Int) -> Bool {
+        guard x >= 0, y >= 0, x < width, y < height else { return false }
+        let pixel = bytes + y * rowBytes + x * channels
+        let blue = Int(pixel[0])
+        let green = Int(pixel[1])
+        let red = Int(pixel[2])
+        return green > 130 && green > red + 40 && green > blue + 20 && red < 190
     }
 
     // MARK: - Meeting DOM traversal
@@ -643,8 +805,16 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
 
             if let classList = axString(element, "AXDOMClassList") {
                 let tokens = Set(classList.split(separator: " ").map(String.init))
-                if !tokens.isDisjoint(with: speaking), let rect = frame(element), rect.width > 0 {
+                let speakingHere = !tokens.isDisjoint(with: speaking)
+                    || (provider == .zoom && Self.zoomSpeakingToken(tokens))
+                if speakingHere, let rect = frame(element), rect.width > 0 {
                     markers.append(rect)
+                    // The name is drawn on the tile, often just outside the
+                    // video rectangle. Put that name on the highlight itself
+                    // so the match does not depend on the name's own box.
+                    if provider == .zoom, let name = zoomSpeakerName(from: element) {
+                        labels.append((name, rect))
+                    }
                 }
             }
 
@@ -668,6 +838,61 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
                 queue.append((child, depth + 1))
             }
         }
+    }
+
+    /// Gallery and speaker view do not share one class. A highlighted Zoom tile
+    /// carries one of these fragments on the frame, the wrap, or the speaking icon.
+    private static func zoomSpeakingToken(_ tokens: Set<String>) -> Bool {
+        for token in tokens {
+            if token.contains("voip-speaking") || token.contains("speaker-active") { return true }
+            if token.contains("video-frame") && token.hasSuffix("--active") { return true }
+        }
+        return false
+    }
+
+    /// The display name in the same Zoom tile as the highlight. The label sits
+    /// under the video, so a point-in-rectangle test on the video misses it.
+    private static func zoomSpeakerName(from marker: AXUIElement) -> String? {
+        var node: AXUIElement? = marker
+        var tile: AXUIElement?
+        for _ in 0..<12 {
+            guard let current = node else { break }
+            if let classList = axString(current, "AXDOMClassList"),
+               classList.contains("video-avatar"),
+               !classList.contains("avatar-footer") {
+                tile = current
+                break
+            }
+            node = axElement(current, kAXParentAttribute as String)
+        }
+        guard let tile else { return nil }
+        var queue: [(AXUIElement, Int)] = [(tile, 0)]
+        var index = 0
+        var fallback: String?
+        while index < queue.count, index < 60 {
+            let (element, depth) = queue[index]
+            index += 1
+            let role = axString(element, kAXRoleAttribute as String) ?? ""
+            let text = firstNonEmpty(
+                axString(element, kAXValueAttribute as String),
+                axString(element, kAXDescriptionAttribute as String),
+                axString(element, kAXTitleAttribute as String)
+            )
+            if let name = participantName(text, provider: .zoom, role: role) {
+                let own = axString(element, "AXDOMClassList") ?? ""
+                let parent = axElement(element, kAXParentAttribute as String)
+                let parentClass = parent.flatMap { axString($0, "AXDOMClassList") } ?? ""
+                if own.contains("avatar-footer") || parentClass.contains("avatar-footer") {
+                    return name
+                }
+                if fallback == nil { fallback = name }
+            }
+            guard depth < 8 else { continue }
+            for child in axElements(element, kAXChildrenAttribute as String) {
+                queue.append((child, depth + 1))
+            }
+        }
+        return fallback
     }
 
     /// Whether any class list on this element's ancestors contains `substring`.
@@ -717,7 +942,6 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
         let name = fields[1]
         guard name.count >= 2, name.count <= 40,
               (1...4).contains(name.split(separator: " ").count),
-              name.rangeOfCharacter(from: .decimalDigits) == nil,
               name.rangeOfCharacter(from: .letters) != nil else { return nil }
         return name
     }
@@ -747,19 +971,24 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
 
         switch provider {
         case .googleMeet:
+            if let room = Self.roomLabel(text) { return room }
             guard (2...3).contains(tokens.count) else { return nil }
             for token in tokens {
                 guard let first = token.first, first.isUppercase else { return nil }
             }
         case .zoom:
-            // Starting point only: same shape as Teams (text nodes, short names,
-            // no digits), to be tightened once a probe shows what Zoom exposes.
-            guard role == "AXStaticText" else { return nil }
+            guard role == "AXStaticText" || role.isEmpty else { return nil }
             guard (1...4).contains(tokens.count) else { return nil }
-            guard text.rangeOfCharacter(from: .decimalDigits) == nil else { return nil }
+            guard text.rangeOfCharacter(from: .letters) != nil else { return nil }
+            let chrome: Set<String> = [
+                "end", "participants", "chat", "mute", "unmute", "share", "record",
+                "more", "react", "reactions", "leave", "stop", "video", "audio",
+                "security", "apps", "breakout", "rooms", "host",
+            ]
+            if tokens.contains(where: { chrome.contains($0.lowercased()) }) { return nil }
         case .microsoftTeams:
             guard (1...4).contains(tokens.count) else { return nil }
-            guard text.rangeOfCharacter(from: .decimalDigits) == nil else { return nil }
+            guard text.rangeOfCharacter(from: .letters) != nil else { return nil }
             let controls: Set<String> = [
                 "mic", "camera", "chat", "people", "raise", "react", "view", "more",
                 "leave", "share", "mute", "unmute", "encryption", "status",
@@ -768,6 +997,25 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
             ]
             if tokens.contains(where: { controls.contains($0.lowercased()) }) { return nil }
         }
+        return text
+    }
+
+    /// A Meet room tile, such as "Boston (19, C11)". The person rule rejects the number.
+    private static func roomLabel(_ text: String) -> String? {
+        let words = text.split(separator: " ").map(String.init)
+        guard (1...6).contains(words.count), text.count <= 40 else { return nil }
+        guard text.rangeOfCharacter(from: .decimalDigits) != nil else { return nil }
+        guard text.rangeOfCharacter(from: .letters) != nil else { return nil }
+        let lower = text.lowercased()
+        if lower.contains("meet -") || lower.contains("gemini") || lower.contains("microphone") {
+            return nil
+        }
+        let named = words.contains { word in
+            guard let first = word.first, first.isLetter, word.count >= 2 else { return false }
+            let word = word.lowercased()
+            return word != "am" && word != "pm"
+        }
+        guard named else { return nil }
         return text
     }
 

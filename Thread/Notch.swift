@@ -29,17 +29,22 @@ enum NotchMetrics {
     static let recordingSidePadding: CGFloat = 86
     /// How far the band drops below the notch when collapsed — the visible strip.
     static let drop: CGFloat = 14
-    /// Radius of the band's two bottom corners; the top corners stay square so
-    /// the band is flush with the screen edge.
+    /// One streaming line under the camera. A little deeper than the idle strip.
+    static let dictationShelf: CGFloat = 32
+    /// Radius of the band's two bottom corners.
     static let bottomRadius: CGFloat = 16
     /// Width of the expanded chat panel.
     static let expandedWidth: CGFloat = 560
     /// Height of just the input row below the control row (before an answer).
-    static let chatInputHeight: CGFloat = 52
+    static let chatInputHeight: CGFloat = 72
     /// Height of the chat body once an answer is streaming in.
     static let chatBodyHeight: CGFloat = 240
     /// Height of the recording-consent body below the control row.
     static let consentBodyHeight: CGFloat = 226
+    /// Icon, title, and the two consent-style buttons.
+    static let meetingPromptHeight: CGFloat = 118
+    /// Title, one description line, and Join / Not Now.
+    static let startingBodyHeight: CGFloat = 132
     /// Fallback size for Macs without a physical notch: a centered top pill.
     static let fallbackWidth: CGFloat = 200
     static let fallbackHeight: CGFloat = 34
@@ -82,20 +87,70 @@ struct NotchGeometry {
 /// The band shape: a rounded-bottom rectangle whose top edge sits flush with the
 /// screen so it merges with the physical notch. Mirrors the bottom-rounded path
 /// from Gradient's `native_overlay.mm`.
+/// Wide along the screen edge, then a concave flare into a narrower body.
+/// Bottom corners stay the ordinary outward round. `topRadius` is the wing depth.
 struct NotchShape: Shape {
+    var topRadius: CGFloat = 12
     var bottomRadius: CGFloat = NotchMetrics.bottomRadius
 
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(topRadius, bottomRadius) }
+        set {
+            topRadius = newValue.first
+            bottomRadius = newValue.second
+        }
+    }
+
+    /// Resting band, including while recording. Taller panels use a slightly deeper wing.
+    /// Dictation keeps the resting wing so the shelf only grows by one line.
+    static func wingRadius(for mode: NotchMode) -> CGFloat {
+        switch mode {
+        case .collapsed, .dictation: return 12
+        case .consent, .meeting, .chatInput, .chatAnswer: return 16
+        }
+    }
+
     func path(in rect: CGRect) -> Path {
-        let r = min(bottomRadius, rect.height, rect.width / 2)
         var path = Path()
-        path.move(to: CGPoint(x: rect.minX, y: rect.minY))          // top-left
-        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))       // top-right
-        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
-        path.addQuadCurve(to: CGPoint(x: rect.maxX - r, y: rect.maxY),
-                          control: CGPoint(x: rect.maxX, y: rect.maxY))
-        path.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
-        path.addQuadCurve(to: CGPoint(x: rect.minX, y: rect.maxY - r),
-                          control: CGPoint(x: rect.minX, y: rect.maxY))
+        guard rect.width > 1, rect.height > 1 else { return path }
+
+        let tr = min(max(topRadius, 0), rect.width / 2, rect.height)
+        let br = min(max(bottomRadius, 0), max(0, (rect.width - tr * 2) / 2), max(0, rect.height - tr))
+        // Quarter-circle cubic, a little tighter than a pure circle.
+        let k: CGFloat = 0.45
+
+        let bodyLeft = rect.minX + tr
+        let bodyRight = rect.maxX - tr
+
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+
+        path.addCurve(
+            to: CGPoint(x: bodyRight, y: rect.minY + tr),
+            control1: CGPoint(x: rect.maxX - tr * k, y: rect.minY),
+            control2: CGPoint(x: bodyRight, y: rect.minY + tr * (1 - k))
+        )
+        path.addLine(to: CGPoint(x: bodyRight, y: rect.maxY - br))
+
+        path.addCurve(
+            to: CGPoint(x: bodyRight - br, y: rect.maxY),
+            control1: CGPoint(x: bodyRight, y: rect.maxY - br * (1 - k)),
+            control2: CGPoint(x: bodyRight - br * (1 - k), y: rect.maxY)
+        )
+        path.addLine(to: CGPoint(x: bodyLeft + br, y: rect.maxY))
+
+        path.addCurve(
+            to: CGPoint(x: bodyLeft, y: rect.maxY - br),
+            control1: CGPoint(x: bodyLeft + br * (1 - k), y: rect.maxY),
+            control2: CGPoint(x: bodyLeft, y: rect.maxY - br * (1 - k))
+        )
+        path.addLine(to: CGPoint(x: bodyLeft, y: rect.minY + tr))
+
+        path.addCurve(
+            to: CGPoint(x: rect.minX, y: rect.minY),
+            control1: CGPoint(x: bodyLeft, y: rect.minY + tr * (1 - k)),
+            control2: CGPoint(x: rect.minX + tr * k, y: rect.minY)
+        )
         path.closeSubpath()
         return path
     }
@@ -103,11 +158,49 @@ struct NotchShape: Shape {
 
 /// What the notch is currently showing. One published value drives both the panel
 /// size and which content the view builds.
+struct DictationVersion: Identifiable, Equatable {
+    var id: String
+    var label: String
+    var text: String
+}
+
 enum NotchMode: Equatable {
     case collapsed          // just the two controls in the ears
     case consent            // recording consent, before capture starts
+    case meeting(MeetingNotchPrompt)
     case chatInput          // narrow input, no question asked yet
     case chatAnswer         // widened panel with the question bubble + answer
+    case dictation          // one streaming line, ears empty
+}
+
+/// A meeting prompt dropped from the notch. The primary action differs; the
+/// layout matches recording consent.
+enum MeetingNotchPrompt: Equatable {
+    case detected
+    case starting
+    case ended
+
+    var title: String {
+        switch self {
+        case .detected: return "Meeting Detected"
+        case .starting: return "Meeting Starting"
+        case .ended: return "Meeting End Detected"
+        }
+    }
+
+    var primaryTitle: String {
+        switch self {
+        case .detected, .starting: return "Transcribe"
+        case .ended: return "End & Summarize"
+        }
+    }
+
+    var showsConsent: Bool {
+        switch self {
+        case .detected: return true
+        case .starting, .ended: return false
+        }
+    }
 }
 
 /// Shared state for the notch overlay: live app references it drives (recording
@@ -120,14 +213,73 @@ final class NotchModel: ObservableObject {
     /// Bumped when the user confirms consent in the notch; `ContentView` observes
     /// it and starts capture (mirroring `confirmRecordingStart`).
     @Published var confirmRecordTick = 0
-
     @Published var mode: NotchMode = .collapsed
+    /// Set when consent is confirmed, before capture reports active, so the
+    /// window uses the recording shelf instead of the idle sliver.
+    var preferRecordingShelf = false
     @Published var query = ""
     /// The question actually sent, shown as a right-aligned bubble above the answer.
     @Published var submittedQuery = ""
     @Published var answer = ""
     @Published var errorText: String?
     @Published var isAnswering = false
+    /// Why the last recording start failed, shown on the consent panel.
+    @Published var failureNote: String?
+    /// Set by the notepad button while a recording is running. The window
+    /// opens that note on the transcript.
+    @Published var revealRecordingNote = false
+    /// Google Meet or Zoom, for the meeting prompt icon.
+    @Published var meetingIcon = "GoogleMeet"
+    /// Calendar event title for Meeting Starting.
+    @Published var startingTitle = ""
+    /// The event's description, when the invite has one.
+    @Published var startingDetail = ""
+    /// The event's Meet, Zoom, or Teams link.
+    var startingJoinURL: URL?
+    /// Join was pressed. The consent card still records into this event.
+    var joinedFromCalendar = false
+    /// The badge has opened into the consent card.
+    @Published var badgeShowsConsent = false
+    /// Title and time shown on the badge.
+    @Published var badgeTitle = ""
+    var badgeStart: Date?
+    var badgeEnd: Date?
+    /// Opens the calendar event, then shows the consent card. Recording waits
+    /// for that card.
+    var onQuietDetection: (() -> Void)?
+    /// Consent after Join. The app creates the named note and records into it.
+    var onStartScheduledMeeting: (() -> Void)?
+
+    func joinStartingMeeting() {
+        guard let url = startingJoinURL else { return }
+        onQuietDetection?()
+        joinedFromCalendar = true
+        badgeShowsConsent = true
+        failureNote = nil
+        // Join is the only action on Meeting Starting. Consent is the next card,
+        // and Start is what begins the transcription.
+        mode = .consent
+        NSWorkspace.shared.open(url)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.joinedFromCalendar, self.mode == .consent else { return }
+            self.mode = .consent
+        }
+    }
+
+    /// Meeting Detected on the badge. The card grows into consent.
+    func showBadgeConsent() {
+        badgeShowsConsent = true
+    }
+    /// Dev dictation. The line is the partial transcript; listening is true
+    /// until the shortcut stops and the finished line is left up to read.
+    @Published var dictationLine = ""
+    @Published var dictationListening = false
+    /// True after the shortcut stops, while the last cleanup runs.
+    @Published var dictationCleaning = false
+    /// Live microphone level for the dictation pill, 0...1.
+    @Published var dictationLevel: CGFloat = 0
+    /// Raw transcript, then each rewrite, so a copy keeps every version.
+    @Published var dictationVersions: [DictationVersion] = []
 
     // Injected from ContentView once its stores exist.
     var capture: AudioCaptureController?
@@ -155,25 +307,59 @@ final class NotchModel: ObservableObject {
     /// coordinated; when the window is closed, drive capture directly so the notch
     /// still works while recording continues headless.
     private func stopRecording() {
-        if NotchController.shared.hasMainWindow {
+        if NotchController.shared.noteWindowIsKey {
             recordToggleTick &+= 1
+        } else if capture?.isActive == true {
+            capture?.stop()
+            if NotchController.shared.hasMainWindow { recordToggleTick &+= 1 }
+        }
+    }
+
+    /// Meeting Detected → the same consent screen a manual record uses.
+    func transcribeDetectedMeeting() {
+        mode = .consent
+    }
+
+    /// Meeting End Detected → stop, when a recording is running.
+    func endDetectedMeeting() {
+        stopActiveRecording()
+        dismiss()
+    }
+
+    private func stopActiveRecording() {
+        if NotchController.shared.hasMainWindow {
+            if capture?.isActive == true { recordToggleTick &+= 1 }
         } else if capture?.isActive == true {
             capture?.stop()
         }
     }
 
     /// Consent confirmed in the notch — start capture and collapse back to the band.
+    /// If the note window is not the key window, start here. The window may still
+    /// exist in the background, and waiting for it is how a tap can do nothing.
     func confirmConsent() {
-        if NotchController.shared.hasMainWindow {
-            confirmRecordTick &+= 1
-        } else {
-            // No window is listening: start capture ourselves. A notch-initiated
-            // start is always a new session, never an append.
+        failureNote = nil
+        let fromCalendar = joinedFromCalendar
+        joinedFromCalendar = false
+        preferRecordingShelf = true
+        NotchController.shared.snapToRecordingShelf()
+        mode = .collapsed
+        if fromCalendar {
+            onStartScheduledMeeting?()
+            return
+        }
+        if !NotchController.shared.noteWindowIsKey {
             capture?.appendTarget = nil
             capture?.appendBaseTranscript = nil
-            capture?.start()
+            // The open window starts on the next tick, after the note's languages
+            // are applied. Starting here as well built a second set of recognizers.
+            if !NotchController.shared.hasMainWindow {
+                capture?.start()
+            }
         }
-        mode = .collapsed
+        if NotchController.shared.noteWindowIsKey || NotchController.shared.hasMainWindow {
+            confirmRecordTick &+= 1
+        }
     }
 
     func openChat() {
@@ -184,10 +370,16 @@ final class NotchModel: ObservableObject {
         mode = .chatInput
     }
 
+    /// Called when a meeting prompt is closed, including when the note window
+    /// comes forward and the notch is put away. The detector remembers the room.
+    var onMeetingDismissed: (() -> Void)?
+
     /// Collapses the notch from any mode and clears the ephemeral chat state. The
     /// model's memory goes with it: a live meeting keeps its own thread, but a
     /// draft conversation the notch started is forgotten so nothing lingers.
     func dismiss() {
+        let wasMeeting: Bool
+        if case .meeting = mode { wasMeeting = true } else { wasMeeting = false }
         askTask?.cancel()
         askTask = nil
         if conversationKey == Self.draftKey { engine?.forgetNoteConversation(Self.draftKey) }
@@ -197,7 +389,13 @@ final class NotchModel: ObservableObject {
         answer = ""
         errorText = nil
         isAnswering = false
+        failureNote = nil
+        joinedFromCalendar = false
+        badgeShowsConsent = false
+        let wasDictation = mode == .dictation
         mode = .collapsed
+        if wasMeeting { onMeetingDismissed?() }
+        if wasDictation { DictationNotchSession.shared.halt() }
     }
 
     func submit() {
@@ -249,6 +447,19 @@ final class NotchModel: ObservableObject {
         if !capture.meetingVolatile.isEmpty {
             pending.append("\(capture.meetingVolatileSpeaker ?? "Meeting"): \(capture.meetingVolatile)")
         }
+        if !capture.youPeerVolatile.isEmpty {
+            pending.append("\(capture.youPeerName ?? "Extra"): \(capture.youPeerVolatile)")
+        }
+        if !capture.meetingPeerVolatile.isEmpty {
+            pending.append("\(capture.meetingPeerName ?? "Extra"): \(capture.meetingPeerVolatile)")
+        }
+        for phase in capture.youPhases {
+            let name = phase.speakerName ?? capture.localUserName ?? "You"
+            pending.append("\(name): \(phase.title)")
+        }
+        for phase in capture.meetingPhases {
+            pending.append("\(phase.speakerName ?? "Meeting"): \(phase.title)")
+        }
 
         return AskEngine.NoteEvidence(
             title: "This meeting",
@@ -262,8 +473,27 @@ final class NotchModel: ObservableObject {
 /// A borderless panel that can take keyboard focus for the chat field without
 /// activating the app, so typing works but Zoom/Meet keeps the foreground.
 final class NotchPanel: NSPanel {
+    /// The only size this window is allowed to be. Layout from the meeting card
+    /// keeps trying to grow it back; those calls are pinned to this size.
+    var lockedSize: NSSize?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    override func animationResizeTime(_ newFrame: NSRect) -> TimeInterval { 0 }
+
+    override func setFrame(_ frameRect: NSRect, display displayFlag: Bool, animate: Bool) {
+        var frame = frameRect
+        if let lockedSize {
+            frame.size = lockedSize
+            frame.origin.x = frameRect.midX - lockedSize.width / 2
+            frame.origin.y = frameRect.maxY - lockedSize.height
+        }
+        super.setFrame(frame, display: displayFlag, animate: false)
+    }
+
+    override func setContentSize(_ size: NSSize) {
+        super.setContentSize(lockedSize ?? size)
+    }
 }
 
 /// The recording control in the left "ear": mirrors the toolbar `RecordButton`'s
@@ -290,11 +520,14 @@ private struct NotchRecordButton: View {
                 .frame(width: 26, height: 26)
                 .background { if scheme == .dark { Circle().fill(.white.opacity(0.75)) } }
 
-                if capture.isActive {
-                    Text(capture.startedAt ?? Date(), style: .timer)
+                if capture.isActive, let started = capture.startedAt {
+                    Text(started, style: .timer)
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(.primary)
                         .monospacedDigit()
+                        // A new session is a new clock. Without this identity the
+                        // timer keeps counting from the previous recording.
+                        .id(started)
                 }
             }
             .contentShape(Rectangle())
@@ -399,34 +632,72 @@ struct NotchView: View {
                height: geo.height + NotchMetrics.consentBodyHeight)
     }
 
+    static func meetingPromptSize(for geo: NotchGeometry) -> CGSize {
+        CGSize(width: NotchMetrics.expandedWidth,
+               height: geo.height + NotchMetrics.meetingPromptHeight)
+    }
+
+    /// Resting shelf. A pixel at the top, so a real prompt can grow downward.
+    static func sliverSize(for geo: NotchGeometry) -> CGSize {
+        CGSize(width: max(geo.width, NotchMetrics.fallbackWidth), height: 1)
+    }
+
     static func size(for mode: NotchMode, geometry geo: NotchGeometry,
-                     recording: Bool) -> CGSize {
-        switch mode {
-        case .collapsed: return compactSize(for: geo, recording: recording)
-        case .consent: return consentSize(for: geo)
-        case .chatInput: return inputSize(for: geo)
-        case .chatAnswer: return answerSize(for: geo)
+                     recording: Bool, sliver: Bool = false) -> CGSize {
+        if sliver {
+            return sliverSize(for: geo)
         }
+        let body: CGSize
+        switch mode {
+        case .collapsed: body = compactSize(for: geo, recording: recording)
+        case .consent: body = consentSize(for: geo)
+        case .meeting(let prompt):
+            let height: CGFloat
+            if prompt.showsConsent {
+                height = NotchMetrics.consentBodyHeight + 36
+            } else if prompt == .starting {
+                height = NotchMetrics.startingBodyHeight
+            } else {
+                height = NotchMetrics.meetingPromptHeight
+            }
+            // End is just an icon, a title, and two short buttons.
+            let width: CGFloat = prompt == .ended ? 420 : NotchMetrics.expandedWidth
+            body = CGSize(width: width, height: geo.height + height)
+        case .chatInput: body = inputSize(for: geo)
+        case .chatAnswer: body = answerSize(for: geo)
+        case .dictation:
+            body = CGSize(width: geo.width + NotchMetrics.sidePadding * 2,
+                          height: geo.height + NotchMetrics.dictationShelf)
+        }
+        // Wings sit outside the previous rectangle. The body stays the old width.
+        let wing = NotchShape.wingRadius(for: mode)
+        return CGSize(width: body.width + wing * 2, height: body.height)
     }
 
     var body: some View {
-        let shape = NotchShape()
+        let shape = NotchShape(topRadius: NotchShape.wingRadius(for: model.mode))
         let scrim = AppAppearance.liquidGlass ? 0.22 : 0.42
         VStack(spacing: 0) {
             // Collapsed, the controls center in the whole visible strip (notch +
             // drop) so they sit mid-band rather than riding up in the notch itself.
             // Expanded, the row stays at notch height so the panel sits right below.
-            controlRow
-                .frame(height: model.mode == .collapsed
-                       ? geometry.height + NotchMetrics.drop
-                       : geometry.height)
+            if model.mode == .dictation {
+                dictationBand
+            } else {
+                controlRow
+                    .frame(height: model.mode == .collapsed
+                           ? geometry.height + NotchMetrics.drop
+                           : geometry.height)
+            }
             switch model.mode {
-            case .collapsed:
+            case .collapsed, .dictation:
                 EmptyView()
             case .consent:
                 consentBody
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .notchInnerPanel()
+            case .meeting(let prompt):
+                meetingPromptBody(prompt)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             case .chatInput:
                 // Input only: the liquid-glass pill floats on the band — no inner
                 // panel behind it, so there's no dark frosted slab around the field.
@@ -435,37 +706,71 @@ struct NotchView: View {
             case .chatAnswer:
                 chatBody
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .notchInnerPanel()
             }
         }
+        .padding(.horizontal, shape.topRadius)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background {
-            // Pure Liquid Glass band — no behind-window blur here; the blur lives on
-            // the inset inner panel, so the outer reads as a clean liquid outline.
-            shape
-                .fill(Color(nsColor: .windowBackgroundColor).opacity(scrim))
-                .glassEffect(AppAppearance.glass(), in: shape)
-                .overlay { shape.stroke(Color.primary.opacity(0.12), lineWidth: 0.5) }
+            // The whole notch is the blurred surface. Chat sits on it directly,
+            // rather than on a second frosted card inside the band.
+            ZStack {
+                if AppAppearance.liquidGlass {
+                    VisualEffectView(material: .underWindowBackground)
+                        .opacity(0.7)
+                        .clipShape(shape)
+                } else {
+                    VisualEffectView(material: .sidebar)
+                        .overlay(Color(nsColor: .windowBackgroundColor).opacity(0.68))
+                        .clipShape(shape)
+                }
+                shape
+                    .fill(Color(nsColor: .windowBackgroundColor).opacity(scrim))
+                    .glassEffect(AppAppearance.glass(), in: shape)
+                    .overlay { shape.stroke(Color.primary.opacity(0.12), lineWidth: 0.5) }
+            }
         }
         .ignoresSafeArea()
+        .transaction { $0.disablesAnimations = true }
         .onExitCommand { if model.mode != .collapsed { model.dismiss() } }
+        .onChange(of: capture.statusMessage) { _, message in
+            let failed = message.hasPrefix("Error")
+                || message.contains("denied")
+                || message.contains("Screen Recording")
+            if failed {
+                model.failureNote = message
+                model.mode = .consent
+            } else if message == "Listening" {
+                model.failureNote = nil
+            }
+        }
         .onChange(of: capture.isActive) { _, active in
             // Chat belongs to the live meeting; if recording stops while it's open,
             // collapse it (which re-sizes the band). Otherwise starting/stopping
             // recording while collapsed swaps between the idle and recording widths.
+            if !active {
+                model.preferRecordingShelf = false
+            }
             if !active, model.mode == .chatInput || model.mode == .chatAnswer {
                 model.dismiss()
             } else {
+                if active, model.mode == .dictation {
+                    DictationNotchSession.shared.yieldToMeeting()
+                }
                 NotchController.shared.syncCollapsedSize()
             }
         }
+    }
+
+    private var isMeetingPrompt: Bool {
+        if case .meeting = model.mode { return true }
+        return false
     }
 
     private var controlRow: some View {
         // Consent is self-contained (its own Cancel / Start), so the ears stay
         // empty then — no record toggle or close button to compete with it.
         HStack(spacing: 0) {
-            if model.mode != .consent {
+            if model.mode != .consent, model.mode != .dictation, !isMeetingPrompt {
                 NotchRecordButton(capture: capture) {
                     model.recordTapped(isRecording: capture.isActive)
                 }
@@ -482,7 +787,7 @@ struct NotchView: View {
     /// (notepad left of chat); otherwise just the notepad that surfaces the app.
     @ViewBuilder private var rightControl: some View {
         switch model.mode {
-        case .consent:
+        case .consent, .meeting, .dictation:
             EmptyView()
         case .chatInput, .chatAnswer:
             NotchChatButton(isOpen: true) { model.dismiss() }
@@ -498,9 +803,142 @@ struct NotchView: View {
         }
     }
 
+    @ViewBuilder
+    private func meetingPromptBody(_ prompt: MeetingNotchPrompt) -> some View {
+        if prompt == .starting {
+            startingBody()
+        } else if prompt.showsConsent {
+            detectedConsentBody(prompt)
+        } else {
+            VStack(alignment: .leading, spacing: 12) {
+                meetingHeading(prompt.title)
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button("Not Now") { model.dismiss() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .keyboardShortcut(.cancelAction)
+                    Button(prompt.primaryTitle) { meetingPrimary(prompt) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+        }
+    }
+
+    /// Meeting Starting. Join opens the event. Consent is the next card.
+    private func startingBody() -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            meetingHeading("Meeting Starting")
+            if !model.startingTitle.isEmpty {
+                Text(model.startingTitle)
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            if !model.startingDetail.isEmpty {
+                Text(model.startingDetail)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                Button("Not Now") { model.dismiss() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .keyboardShortcut(.cancelAction)
+                Button("Join") { model.joinStartingMeeting() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(model.startingJoinURL == nil)
+            }
+            .padding(.bottom, 8)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    /// Meeting Detected and the consent notice are one panel. The actions sit
+    /// on the bottom edge of the notch, in the space under the legal line.
+    private func detectedConsentBody(_ prompt: MeetingNotchPrompt) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            meetingHeading(prompt.title)
+            if prompt == .starting, !model.startingTitle.isEmpty {
+                Text(model.startingTitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Text("Before starting, notify everyone that:")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .padding(.bottom, 2)
+            consentLine("This meeting is being recorded for transcription.")
+            consentLine("No audio is retained.")
+            consentLine("The transcript is processed and stored locally on this device only.")
+            consentLine("Anyone may object at any time — if they do, stop immediately.")
+            Text("Users are solely responsible for ensuring compliance with applicable local laws, including obtaining necessary consents prior to recording or summarizing audio/meetings.")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 2)
+            Spacer(minLength: 8)
+            HStack(spacing: 8) {
+                Spacer()
+                Button("Not Now") { model.dismiss() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .keyboardShortcut(.cancelAction)
+                Button("I’ve notified everyone — Start") { model.confirmConsent() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(.bottom, 16)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    private func meetingHeading(_ title: String) -> some View {
+        HStack(spacing: 10) {
+            Image(model.meetingIcon)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(height: 28)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+        }
+    }
+
+    private func meetingPrimary(_ prompt: MeetingNotchPrompt) {
+        switch prompt {
+        case .detected, .starting: model.confirmConsent()
+        case .ended: model.endDetectedMeeting()
+        }
+    }
+
     private var consentBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
+                if let note = model.failureNote {
+                    Text(note)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Text("Get consent from everyone")
                     .font(.system(size: 13, weight: .semibold))
                 Text("Before starting, notify everyone that:")
@@ -534,6 +972,55 @@ struct NotchView: View {
             .padding(.vertical, 10)
         }
         .scrollIndicators(.hidden)
+    }
+
+    /// One line under the camera. The record and note buttons stay off this mode.
+    private var dictationBand: some View {
+        let spoken = model.dictationLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        let waiting = model.dictationCleaning || (spoken.isEmpty && model.dictationListening)
+        return VStack(spacing: 0) {
+            Color.clear
+                .frame(height: geometry.height)
+                .accessibilityHidden(true)
+            Group {
+                if waiting {
+                    DictationWaitingDots()
+                } else {
+                    Text(spoken)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .frame(height: NotchMetrics.dictationShelf)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(model.dictationCleaning ? "Cleaning" : (waiting ? "Listening" : spoken))
+    }
+
+    /// One circle, then two, then three, with a gap between each. Drawn shapes,
+    /// so they never collapse into a punctuation ellipsis.
+    private struct DictationWaitingDots: View {
+        @State private var count = 1
+        private let tick = Timer.publish(every: 0.4, on: .main, in: .common).autoconnect()
+
+        var body: some View {
+            HStack(spacing: 4) {
+                ForEach(0..<count, id: \.self) { _ in
+                    Circle()
+                        .fill(Color.secondary)
+                        .frame(width: 2, height: 2)
+                }
+            }
+            .frame(height: 16, alignment: .leading)
+            .accessibilityLabel("Listening")
+            .onReceive(tick) { _ in
+                count = count % 3 + 1
+            }
+        }
     }
 
     private func consentLine(_ text: String) -> some View {
@@ -579,22 +1066,32 @@ struct NotchView: View {
         .onAppear { chatFocused = true }
     }
 
-    /// A Liquid Glass pill for the first question and any follow-ups; sits at the
-    /// foot of the panel below the streaming answer. Carries a light adaptive tint
-    /// (dark in dark mode, light in light mode) so the typed text keeps its
-    /// contrast — clear glass alone left white text invisible over a light desktop.
+    /// The same send field as the note: a taller pill and an up arrow.
     private var chatInputField: some View {
-        TextField("Ask anything about this meeting", text: $model.query)
-            .textFieldStyle(.plain)
-            .font(.system(size: 12))
-            .foregroundStyle(.primary)
-            .focused($chatFocused)
-            .onSubmit { model.submit() }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .background(Color(nsColor: .windowBackgroundColor).opacity(0.55), in: .capsule)
-            .glassEffect(AppAppearance.glass(interactive: true), in: .capsule)
-            .overlay { Capsule().strokeBorder(.primary.opacity(0.18), lineWidth: 0.5) }
+        let trimmed = model.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return HStack(spacing: 8) {
+            TextField("Ask anything about this meeting", text: $model.query)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .foregroundStyle(.primary)
+                .focused($chatFocused)
+                .onSubmit { model.submit() }
+            Button { model.submit() } label: {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 26, height: 26)
+                    .background(Circle().fill(Color.accentColor))
+            }
+            .buttonStyle(.plain)
+            .disabled(trimmed.isEmpty)
+            .opacity(trimmed.isEmpty ? 0.4 : 1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.55), in: .capsule)
+        .glassEffect(AppAppearance.glass(interactive: true), in: .capsule)
+        .overlay { Capsule().strokeBorder(.primary.opacity(0.18), lineWidth: 0.5) }
     }
 }
 
@@ -607,7 +1104,9 @@ final class NotchController {
     let model = NotchModel()
     private var panel: NotchPanel?
     private var screenObserver: NSObjectProtocol?
+    private var focusObservers: [NSObjectProtocol] = []
     private var modeCancellable: AnyCancellable?
+    private var appliedMode: NotchMode = .collapsed
     private var previousApp: NSRunningApplication?
     private var wasOpen = false
 
@@ -615,6 +1114,7 @@ final class NotchController {
         modeCancellable = model.$mode
             .removeDuplicates()
             .sink { [weak self] mode in self?.applyMode(mode) }
+        startFocusObservers()
     }
 
     var isVisible: Bool { panel != nil }
@@ -634,9 +1134,118 @@ final class NotchController {
         if isVisible { rehost() }
     }
 
-    /// Shows or hides the notch to match a stored preference.
+    /// Off means the notch never appears, including for a detected meeting.
+    var notchAllowed: Bool {
+        if UserDefaults.standard.object(forKey: AppSettings.notchEnabledKey) == nil { return false }
+        return UserDefaults.standard.bool(forKey: AppSettings.notchEnabledKey)
+    }
+
+    /// The notch shows a detected meeting only while Thread is closed or minimized.
     func setEnabled(_ enabled: Bool) {
-        enabled ? show() : hide()
+        if enabled { syncVisibility() } else { hide() }
+    }
+
+    /// Whether the note window is the key window. A window left open behind
+    /// another app does not count.
+    var noteWindowIsKey: Bool { mainWindowIsFront }
+
+    /// True only when the note window itself is the key window. A visible window
+    /// sitting behind another app does not count, and neither does the notch panel.
+    private var mainWindowIsFront: Bool {
+        guard NSApp.isActive, let key = NSApp.keyWindow else { return false }
+        return !(key is NotchPanel)
+            && key.canBecomeMain
+            && key.isVisible
+            && !key.isMiniaturized
+    }
+
+    /// No visible note window, or every note window is minimized.
+    private var noteWindowIsClosedOrMinimized: Bool {
+        let windows = NSApp.windows.filter { !($0 is NotchPanel) && $0.canBecomeMain }
+        if windows.isEmpty { return true }
+        return windows.allSatisfy { !$0.isVisible || $0.isMiniaturized }
+    }
+
+    func syncVisibility() {
+        guard notchAllowed else {
+            hide()
+            return
+        }
+        // A meeting card stays up even while the note window is in front.
+        // Hiding it there marked the room as shown, so a new room never appeared.
+        // Dictation and a recording that is still running keep the notch.
+        if mainWindowIsFront, model.mode != .collapsed, model.mode != .dictation {
+            if case .meeting = model.mode {
+                // Fall through and show the card.
+            } else {
+                model.dismiss()
+            }
+        }
+        // Nothing to show: no recording, no dictation, no meeting card.
+        // Take the panel away entirely. A 1pt window still drew the idle buttons.
+        if wantsSliver(for: model.mode) {
+            conceal()
+            return
+        }
+        if panel == nil {
+            show()
+        } else {
+            applyMode(model.mode)
+        }
+    }
+
+    /// Hides the overlay without clearing a recording, dictation, or meeting card.
+    private func conceal() {
+        guard panel != nil else { return }
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
+        panel?.orderOut(nil)
+        panel = nil
+    }
+
+    /// Idle is a 1pt sliver. A live transcription uses the real shelf, even while
+    /// the note is in front, so it sits on the camera instead of drawing out of
+    /// the sliver. Dictation and meeting cards are never the sliver.
+    private func wantsSliver(for mode: NotchMode) -> Bool {
+        if mode != .collapsed { return false }
+        if model.preferRecordingShelf || model.capture?.isActive == true { return false }
+        return true
+    }
+
+    private var recordingShelf: Bool {
+        model.preferRecordingShelf || model.capture?.isActive == true
+    }
+
+    private func startFocusObservers() {
+        let names: [Notification.Name] = [
+            NSApplication.didBecomeActiveNotification,
+            NSApplication.didResignActiveNotification,
+            NSWindow.willCloseNotification,
+            NSWindow.didResignKeyNotification,
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+        ]
+        for name in names {
+            focusObservers.append(
+                NotificationCenter.default.addObserver(
+                    forName: name, object: nil, queue: .main
+                ) { [weak self] note in
+                    if let window = note.object as? NSWindow, window is NotchPanel { return }
+                    let closed = note.name == NSWindow.willCloseNotification
+                    Task { @MainActor in
+                        self?.syncVisibility()
+                        if closed {
+                            // The window is still visible during willClose.
+                            try? await Task.sleep(nanoseconds: 200_000_000)
+                            self?.syncVisibility()
+                        }
+                    }
+                }
+            )
+        }
     }
 
     /// Brings the main Thread window to the front from the notch's notepad button.
@@ -644,6 +1253,9 @@ final class NotchController {
     /// the window, re-opening the app bundle triggers the standard reopen that
     /// recreates a WindowGroup window.
     func openMainApp() {
+        if model.capture?.isActive == true {
+            model.revealRecordingNote = true
+        }
         NSApp.activate(ignoringOtherApps: true)
         if let window = NSApp.windows.first(where: {
             !($0 is NotchPanel) && $0.canBecomeMain
@@ -665,11 +1277,33 @@ final class NotchController {
         reposition()
     }
 
-    func show() {
-        guard panel == nil else { reposition(); return }
+    /// Shows the shelf even while the note window is open. Meeting prompts stay
+    /// behind `syncVisibility`; dictation is the exception.
+    func ensureVisible() {
+        guard notchAllowed else { return }
+        show()
+    }
+
+    /// Opens the notch if it is hidden so a meeting prompt has somewhere to land.
+    /// Call this after `mode` is already `.meeting`. Building the panel earlier,
+    /// while the change is still in flight, leaves a full-size shelf with the
+    /// idle controls and no prompt.
+    func presentPrompt() {
+        if AppSettings.usesBadge {
+            BadgeController.shared.present(model)
+            return
+        }
+        syncVisibility()
+    }
+
+    func show(for mode: NotchMode? = nil) {
+        guard panel == nil else { applyMode(mode ?? model.mode); return }
         guard let geometry = NotchGeometry.current(), let capture = model.capture else { return }
 
-        let size = NotchView.compactSize(for: geometry, recording: capture.isActive)
+        let sizing = mode ?? model.mode
+        let recording = capture.isActive
+        let size = NotchView.size(for: sizing, geometry: geometry, recording: recording,
+                                  sliver: wantsSliver(for: sizing))
         let panel = NotchPanel(contentRect: NSRect(origin: .zero, size: size),
                                styleMask: [.borderless, .nonactivatingPanel],
                                backing: .buffered,
@@ -691,13 +1325,19 @@ final class NotchController {
         let host = NSHostingView(rootView: NotchView(geometry: geometry,
                                                      capture: capture,
                                                      model: model))
+        // The view fills the frame we set. It must not grow the panel to its
+        // own ideal size — that turns the thin recording shelf into a tall
+        // empty sheet and keeps the main thread too busy to show words.
+        host.sizingOptions = []
+        host.translatesAutoresizingMaskIntoConstraints = true
         host.autoresizingMask = [.width, .height]
         host.frame = NSRect(origin: .zero, size: size)
         panel.contentView = host
         self.panel = panel
 
-        reposition()
+        place(panel, frameFor(size, on: geometry.screen))
         panel.orderFrontRegardless()
+        applyMode(sizing)
 
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -731,20 +1371,33 @@ final class NotchController {
     /// Uses the delivered `mode`, not the model getter: `@Published` fires in
     /// `willSet`, so `model.mode` still reads its old value here.
     private func applyMode(_ mode: NotchMode) {
+        let previous = appliedMode
+        appliedMode = mode
+        // A meeting prompt can replace the shelf without going through the hotkey.
+        // Stop the mic whenever dictation is no longer the mode on screen.
+        if previous == .dictation, mode != .dictation {
+            DictationNotchSession.shared.halt()
+        }
         guard let panel, let geometry = NotchGeometry.current() else { return }
-        let recording = model.capture?.isActive ?? false
-        let frame = frameFor(NotchView.size(for: mode, geometry: geometry, recording: recording),
-                             on: geometry.screen)
-        let open = mode != .collapsed
+        // Nothing to show. Remove the window. Leaving it up is the empty card
+        // that stays after Not Now, with the idle mic drawn in the old frame.
+        if wantsSliver(for: mode) {
+            if wasOpen { _ = previousApp?.activate() }
+            previousApp = nil
+            wasOpen = false
+            conceal()
+            return
+        }
+        let frame = frameFor(
+            NotchView.size(for: mode, geometry: geometry, recording: recordingShelf,
+                           sliver: false),
+            on: geometry.screen)
+        // Dictation is a taller resting shelf. It must not take keyboard focus.
+        let open = mode != .collapsed && mode != .dictation
 
         if open && !wasOpen { previousApp = NSWorkspace.shared.frontmostApplication }
 
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.28
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            ctx.allowsImplicitAnimation = true
-            panel.animator().setFrame(frame, display: true)
-        }
+        place(panel, frame)
 
         if open && !wasOpen {
             panel.makeKeyAndOrderFront(nil)
@@ -755,19 +1408,47 @@ final class NotchController {
         wasOpen = open
     }
 
+    /// Pins the window to the recording shelf before speech startup begins.
+    func snapToRecordingShelf() {
+        guard let panel, let geometry = NotchGeometry.current() else { return }
+        let size = NotchView.size(for: .collapsed, geometry: geometry, recording: true, sliver: false)
+        place(panel, frameFor(size, on: geometry.screen))
+    }
+
     /// Re-measures the notch and positions the panel over it at its current size.
     private func reposition() {
         guard let panel, let geometry = NotchGeometry.current() else { return }
-        let recording = model.capture?.isActive ?? false
-        let size = NotchView.size(for: model.mode, geometry: geometry, recording: recording)
-        panel.setFrame(frameFor(size, on: geometry.screen), display: true)
+        let size = NotchView.size(for: model.mode, geometry: geometry, recording: recordingShelf,
+                                  sliver: wantsSliver(for: model.mode))
+        place(panel, frameFor(size, on: geometry.screen))
+    }
+
+    /// Keeps the overlay exactly the size we chose. A hosting view will otherwise
+    /// stretch a borderless panel up to its ideal height.
+    private func place(_ panel: NotchPanel, _ frame: NSRect) {
+        // Unlock first. The shelf lock was rejecting the wider meeting card,
+        // so Meeting Starting drew into the notch width and the title clipped.
+        panel.lockedSize = nil
+        panel.contentMinSize = NSSize(width: 1, height: 1)
+        panel.contentMaxSize = NSSize(width: 4000, height: 4000)
+        panel.setFrame(frame, display: true)
+        panel.lockedSize = frame.size
+        panel.contentMinSize = frame.size
+        panel.contentMaxSize = frame.size
+        panel.contentView?.frame = NSRect(origin: .zero, size: frame.size)
+    }
+
+    /// Grows the shelf as raw text and rewrites are added.
+    func syncDictationSize() {
+        guard model.mode == .dictation else { return }
+        reposition()
     }
 
     /// Re-sizes the collapsed band when recording starts or stops, since the idle
     /// and recording widths differ but both live in the `.collapsed` mode.
     func syncCollapsedSize() {
         guard model.mode == .collapsed else { return }
-        applyMode(.collapsed)
+        syncVisibility()
     }
 
     private func frameFor(_ size: CGSize, on screen: NSScreen) -> NSRect {

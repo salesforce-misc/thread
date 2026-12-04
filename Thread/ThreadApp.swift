@@ -36,6 +36,9 @@ struct ThreadApp: App {
     @StateObject private var store = SessionStore()
     @StateObject private var capture = AudioCaptureController()
     @StateObject private var engine = AskEngine()
+    @StateObject private var meetings = MeetingDetector()
+    @StateObject private var notesSync = NotesSyncController()
+    @StateObject private var glossary = Glossary()
 
     var body: some Scene {
         WindowGroup {
@@ -43,6 +46,49 @@ struct ThreadApp: App {
                 .environmentObject(store)
                 .environmentObject(capture)
                 .environmentObject(engine)
+                .environmentObject(meetings)
+                .environmentObject(notesSync)
+                .environmentObject(glossary)
+                .task {
+                    DictationNotchSession.shared.installHotkey()
+                    meetings.endActiveRecording = { capture.stop() }
+                    meetings.recordingIsActive = { capture.isActive }
+                    NotchController.shared.model.onMeetingDismissed = { meetings.dismiss() }
+                    NotchController.shared.model.onQuietDetection = { meetings.quietNextDetection() }
+                    NotchController.shared.model.onStartScheduledMeeting = {
+                        guard let event = meetings.startingMeeting else { return }
+                        meetings.acceptStarting()
+                        guard let url = store.createEventNote(
+                            title: event.title,
+                            start: event.start,
+                            people: event.people
+                        ) else { return }
+                        capture.appendTarget = url
+                        capture.appendBaseTranscript = store.rawTranscript(of: url)
+                        capture.peerLocaleIDs = store.extraLanguages(of: url)
+                        capture.start()
+                        NotificationCenter.default.post(
+                            name: .threadOpenStartedMeeting, object: url)
+                    }
+                    meetings.onNotchPrompt = { prompt in
+                        // End & Summarize only matters while a transcription is
+                        // running. Leaving a call you never started stays quiet.
+                        if prompt == .ended, !capture.isActive { return }
+                        NotchController.shared.model.startingTitle = meetings.startingMeeting?.title ?? ""
+                        NotchController.shared.model.startingDetail = meetings.startingMeeting?.detail ?? ""
+                        NotchController.shared.model.startingJoinURL = meetings.startingMeeting?.joinURL
+                        NotchController.shared.model.badgeTitle = meetings.startingMeeting?.title
+                            ?? meetings.detected?.title ?? "Meeting"
+                        NotchController.shared.model.badgeStart = meetings.startingMeeting?.start
+                        NotchController.shared.model.badgeEnd = meetings.startingMeeting?.end
+                        NotchController.shared.model.meetingIcon = meetings.meetingIcon
+                        if NotchController.shared.model.joinedFromCalendar { return }
+                        NotchController.shared.model.badgeShowsConsent = false
+                        NotchController.shared.model.mode = .meeting(prompt)
+                        NotchController.shared.presentPrompt()
+                    }
+                    meetings.start()
+                }
                 #if !DEBUG
                 // Check on every launch (Sparkle's built-in schedule otherwise
                 // only checks ~once a day). Silent: it downloads/installs in the
@@ -50,7 +96,7 @@ struct ThreadApp: App {
                 .task { updaterController.updater.checkForUpdatesInBackground() }
                 #endif
         }
-        .defaultSize(width: 820, height: 560)
+        .defaultSize(width: WindowSizer.pageWidth, height: WindowSizer.pageHeight)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(after: .appInfo) {
@@ -60,6 +106,10 @@ struct ThreadApp: App {
             }
             #if DEBUG
             CommandMenu("Debug") {
+                Button("Notch Dictation") {
+                    DictationNotchSession.shared.toggle()
+                }
+                Divider()
                 Button("Probe Meet Accessibility") {
                     MeetAccessibilityProbe.shared.probeOnce(provider: .googleMeet)
                 }
@@ -148,6 +198,14 @@ struct ThreadApp: App {
                 Button("Add Link") { Self.format(#selector(NotesTextView.threadInsertLink(_:))) }
                     .keyboardShortcut("k")
             }
+        }
+
+        Settings {
+            ThreadSettings()
+                .environmentObject(store)
+                .environmentObject(capture)
+                .environmentObject(notesSync)
+                .environmentObject(glossary)
         }
     }
 

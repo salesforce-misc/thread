@@ -32,14 +32,26 @@ struct ContentView: View {
     @EnvironmentObject private var store: SessionStore
     @EnvironmentObject private var capture: AudioCaptureController
     @EnvironmentObject private var engine: AskEngine
+    @EnvironmentObject private var meetings: MeetingDetector
+    @EnvironmentObject private var notesSync: NotesSyncController
+    @Environment(\.colorScheme) private var scheme
     @StateObject private var search = SearchController()
-    @StateObject private var glossary = Glossary()
+    @EnvironmentObject private var glossary: Glossary
     @StateObject private var enhanceTemplates = EnhanceTemplateStore()
-    @StateObject private var notesSync = NotesSyncController()
     /// Shared state for the notch overlay; observed here so its record button can
     /// drive the same consent-aware start/stop as the toolbar's.
     @ObservedObject private var notchModel = NotchController.shared.model
-    @State private var selection: SidebarItem? = .liveCurrent
+    @ObservedObject private var calendar = AppleCalendarController.shared
+    /// The open row. Held as a class so clicking from note to note updates the
+    /// page and the list highlight without rebuilding the rest of the window.
+    @State private var nav = NoteNavigation()
+    /// Extra spoken languages for the open note. A new note starts from the last choice.
+    @State private var extraLanguageIDs: [String] = NoteLanguages.lastUsed()
+    @State private var languageChoices: [NoteLanguages.Choice] = []
+    /// Home / note / live, without the file URL. The window only rebuilds when
+    /// this changes, so moving between notes does not.
+    @State private var selectionKind: NoteNavigation.Kind = .home
+    private var selection: SidebarItem? { nav.item }
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var pane: SessionPane = .transcript
     /// AI (sparkles) prompt panel floating over the detail area.
@@ -49,6 +61,23 @@ struct ContentView: View {
     @State private var enhanceTick = 0
     /// Incremented by ⌘L to open and focus the note's ask bar.
     @State private var askFocusTick = 0
+    /// The ask field that lives on Home. Sending it opens the conversation panel.
+    @State private var homeAsk = ""
+    @State private var homeAskFocus = 0
+    /// True while the Home field is clicked, so the suggestion pills are up
+    /// before a message is sent.
+    @State private var homeAskFocused = false
+    /// Last five meetings, ordered by when the meeting happened.
+    @State private var homeMeetings: [HomeMeeting] = []
+    /// A model summary of those five lines. Loaded after the list, on its own.
+    @State private var homeOverview = ""
+    /// The calendar row whose description is open. Nil keeps every row closed.
+    @State private var expandedCalendarEventID: String?
+    /// Home has been scrolled off the greeting, so the top edge can fade.
+    @State private var homeScrolledFromTop = false
+    @State private var hoveringCalendarConnect = false
+    /// A question typed on Home, handed to the conversation panel to send.
+    @State private var askSeed = ""
     /// True while an AI note enhancement is running (drives the toolbar spinner).
     @State private var isEnhancing = false
     /// Glossary corrections detected by the last enhance, awaiting the user's
@@ -70,6 +99,8 @@ struct ContentView: View {
     /// The note just created by typing into a blank compose view — used to
     /// autofocus its editor after it promotes into a saved note.
     @State private var justPromotedURL: URL?
+    /// A note created by New Note before any typing. Left empty, it is removed.
+    @State private var blankNoteURL: URL?
     /// True when the Setup surface is open. It replaces the detail area with an
     /// (empty for now) background; the folder sidebar stays put.
     @State private var showSetup = false
@@ -88,13 +119,10 @@ struct ContentView: View {
     @State private var editingEnhanceTemplateID: UUID?
     /// Appearance: "true" Liquid Glass (clear) vs the default tinted look.
     /// Observed here so toggling it re-renders every glass surface below.
-    @AppStorage(AppAppearance.liquidGlassKey) private var liquidGlass = false
+    @AppStorage(AppAppearance.liquidGlassKey) private var liquidGlass = true
     @AppStorage(AppAppearance.colorSchemeKey) private var appColorScheme = AppColorScheme.system
-    /// Whether the Liquid Glass notch overlay hugging the MacBook notch is shown.
+    /// Whether the notch may appear. On by default. Off means it never shows.
     @AppStorage(AppSettings.notchEnabledKey) private var notchEnabled = false
-    /// Experimental: label turns with on-screen speaker names. Off by default;
-    /// read at recording start, so flipping it applies to the next recording.
-    @AppStorage(AppSettings.speakerNamesKey) private var speakerNamesEnabled = false
     /// Mirror sessions into Apple Notes for reading on your phone. Off by default;
     /// a Thread folder is created only after they pick an account and press Create Folder.
     @AppStorage(AppSettings.notesSyncEnabledKey) private var notesSyncEnabled = false
@@ -105,8 +133,8 @@ struct ContentView: View {
     /// Filename template used only when creating future unnamed sessions.
     @AppStorage(AppSettings.sessionNamingTemplateKey)
     private var sessionNamingTemplate = AppSettings.defaultSessionNamingTemplate
-    /// Empty means Thread's built-in Default; otherwise the UUID of a custom
-    /// template from `enhanceTemplates`.
+    /// UUID of the Enhance template notes use when they have not chosen their own.
+    /// Empty resolves to Overview.
     @AppStorage(AppSettings.selectedEnhanceTemplateKey)
     private var selectedEnhanceTemplateID = ""
 
@@ -129,9 +157,9 @@ struct ContentView: View {
         if capture.isActive { return false }
         // Tapping New opens the expanded blank compose view, not the compact rail.
         if composingNew { return false }
-        switch selection ?? .liveCurrent {
-        case .liveCurrent: return capture.entries.isEmpty
-        case .session: return false
+        switch selectionKind {
+        case .home, .tasks, .templates, .session: return false
+        case .live: return capture.entries.isEmpty
         }
     }
 
@@ -144,9 +172,13 @@ struct ContentView: View {
     /// to ask about and room to ask in — a saved one or the meeting being recorded,
     /// which is when "what did they just say?" gets asked. Where it shows it stands in
     /// for the toolbar's chat glyph; two doors to one conversation would only compete.
+    /// Consent hides the bar for a moment. The toolbar glyph stays hidden too.
+    private var noteOwnsAsk: Bool {
+        !isCompact && !showSetup && !showTasks && engine.isAvailable
+    }
+
     private var showsInlineAsk: Bool {
-        !isCompact && !showSetup && !showTasks
-            && pendingRecordingStart == nil && engine.isAvailable
+        noteOwnsAsk && pendingRecordingStart == nil
     }
 
     /// The saved note currently in view (drives the AI panel's `@ current note`
@@ -157,8 +189,11 @@ struct ContentView: View {
     }
 
     private var selectedEnhanceTemplate: EnhanceTemplate? {
-        guard let id = UUID(uuidString: selectedEnhanceTemplateID) else { return nil }
-        return enhanceTemplates.templates.first { $0.id == id }
+        if let id = UUID(uuidString: selectedEnhanceTemplateID),
+           let template = enhanceTemplates.templates.first(where: { $0.id == id }) {
+            return template
+        }
+        return enhanceTemplates.overview
     }
 
     private var selectedEnhanceTemplateName: String {
@@ -166,26 +201,45 @@ struct ContentView: View {
             let name = template.name.trimmingCharacters(in: .whitespacesAndNewlines)
             return name.isEmpty ? "Untitled Template" : name
         }
-        return "Default"
+        return "Overview"
+    }
+
+    /// Title for the sidebar row of a new recording, before or after its file exists.
+    private var recordingSidebarTitle: String {
+        let title = capture.currentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty { return title }
+        if let url = store.liveURL {
+            return url.deletingPathExtension().lastPathComponent
+        }
+        return "Recording"
+    }
+
+    /// The system toggle animates the column. Writing it with animations off makes the sidebar snap.
+    private var snappedColumnVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding(
+            get: { columnVisibility },
+            set: { newValue in
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    columnVisibility = newValue
+                }
+            }
+        )
     }
 
     private var navigationContent: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
+        NavigationSplitView(columnVisibility: snappedColumnVisibility) {
             Sidebar(store: store,
                     search: search,
                     notesSync: notesSync,
-                    selection: $selection,
-                    showActions: !isCompact,
-                    showInlineSearch: isCompact,
+                    nav: nav,
                     notesSyncEnabled: notesSyncEnabled,
                     notesSyncAccount: notesSyncAccount,
                     isRecording: capture.isActive,
-                    onToggleSearch: toggleSearch,
-                    onOpenSetup: openSetup,
-                    onOpenTasks: openTasks,
-                    // Compact's New Note is the notes-only compose, with the editor
-                    // focused; expanded starts from the transcript side.
-                    onNewNote: isCompact ? newNote : newSession,
+                    isNewRecording: capture.isActive && capture.appendTarget == nil,
+                    recordingURL: capture.isActive ? (capture.appendTarget ?? store.liveURL) : nil,
+                    recordingTitle: recordingSidebarTitle,
                     onNoteMoved: { old, new in
                         glossary.noteMoved(from: old, to: new)
                         engine.noteConversationMoved(from: old, to: new)
@@ -193,134 +247,212 @@ struct ContentView: View {
                     onNoteDeleted: { url in
                         glossary.noteDeleted(url)
                         engine.forgetNoteConversation(url)
+                    },
+                    onNewNote: newNote,
+                    onOpenSeries: { url in
+                        showTasks = false
+                        showSetup = false
+                        pane = .notes
+                        nav.item = .session(url)
                     })
                 .modifier(SidebarColumnWidth(compact: isCompact))
-                // The bite in the bottom-left corner. The rows are masked to the
-                // panel's shape, the sidebar's material is drawn on that same shape
-                // behind them, and the page backdrop stays full-bleed underneath — so
-                // the corner the panel gives up shows the base the window sits on.
-                .pageGlassBackground()
-                .overlay(alignment: .bottomLeading) {
-                    SidebarActions(store: store,
-                                   onNewNote: isCompact ? newNote : newSession,
-                                   onOpenSetup: openSetup)
+                .background {
+                    // Light mode is a plain white column. Dark keeps the dimmed
+                    // sidebar material so the list still separates from the note.
+                    if scheme == .dark {
+                        VisualEffectView(material: .sidebar)
+                            .overlay(Color.black.opacity(0.28))
+                            .ignoresSafeArea()
+                    } else {
+                        Color.white.ignoresSafeArea()
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .threadSeriesNeedsSummary)) { note in
+                    guard let request = note.object as? SeriesSummaryRequest else { return }
+                    SeriesSummaryCoordinator.shared.schedule(request, engine: engine, store: store)
                 }
                 .allowsHitTesting(pendingRecordingStart == nil)
                 .accessibilityHidden(pendingRecordingStart != nil)
                 // Compact: the search button takes the toggle's spot instead.
                 .modifier(RemoveSidebarToggle(active: isCompact))
         } detail: {
-            detail
-                // Soft-focus the transcript/notes behind the AI chat so you can
-                // still see it through the glass without it competing for focus.
-                .blur(radius: showAI || pendingRecordingStart != nil ? 7 : 0)
-                .animation(.easeInOut(duration: 0.2), value: showAI)
-                .animation(
-                    .easeInOut(duration: 0.2),
-                    value: pendingRecordingStart != nil
-                )
-                .toolbar { detailToolbar }
-                .overlay {
-                    if let pendingRecordingStart {
-                        RecordingConsentPanel(
-                            onConfirm: {
-                                confirmRecordingStart(pendingRecordingStart)
-                            },
-                            onCancel: cancelRecordingStart
-                        )
-                        .transition(.opacity)
-                    } else if showAI {
-                        AIPanel(isPresented: $showAI, engine: engine,
-                                currentNoteURL: selectedSavedURL,
-                                onOpenNote: { url in
-                                    selection = .session(url)
-                                    showAI = false
-                                })
-                        .transition(.opacity)
-                    }
-                }
-                // A docked third column rather than an overlay: as an overlay these
-                // covered the note's right-hand side, so the text they are about
-                // stayed hidden behind them. Inset, the note reflows into what's
-                // left and the panel reads as the third of three columns.
-                .safeAreaInset(edge: .trailing, spacing: 0) { dockedColumn }
+            NoteDetailHost(nav: nav) { _ in
+                notePage
+            }
+            .toolbar { detailToolbar }
+            .background {
+                NoteSelectionRelay(nav: nav, onChange: applySelectionChange)
+            }
         }
+        .animation(nil, value: columnVisibility)
+    }
+
+    /// The note, Home, or Tasks. Rebuilt when the open row changes. The sidebar
+    /// and toolbar stay up, because they are not inside this host.
+    private var notePage: some View {
+        HStack(spacing: 0) {
+            noteColumn
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if dockedColumnWidth > 0 {
+                dockedColumn
+                    .frame(width: dockedColumnWidth)
+                    .transition(.identity)
+            }
+        }
+        .animation(nil, value: dockedColumnWidth)
+        .pageGlassBackground()
+    }
+
+    /// The note. Consent and an open chat thread blur the page inside the note.
+    /// This lighter veil is only the older Ask panel. Tasks sits beside this.
+    private var noteColumn: some View {
+        detail
+            .blur(radius: showAI ? 7 : 0)
+            .animation(.easeInOut(duration: 0.2), value: showAI)
+            .overlay {
+                if let pendingRecordingStart {
+                    RecordingConsentPanel(
+                        onConfirm: {
+                            confirmRecordingStart(pendingRecordingStart)
+                        },
+                        onCancel: cancelRecordingStart
+                    )
+                    .transition(.opacity)
+                } else if showAI {
+                    AIPanel(isPresented: $showAI, engine: engine, store: store,
+                            currentNoteURL: selectedSavedURL,
+                            seed: $askSeed,
+                            onOpenNote: { url in
+                                nav.item = .session(url)
+                                showAI = false
+                            },
+                            onCommitImport: { commit in
+                                guard let url = store.importReviewed(
+                                    title: commit.title, date: commit.date,
+                                    entries: commit.entries, notes: commit.notes
+                                ) else { return nil }
+                                pane = commit.entries.isEmpty ? .notes : .transcript
+                                nav.item = .session(url)
+                                showAI = false
+                                if !commit.entries.isEmpty {
+                                    let transcript = commit.spoken
+                                    let template = selectedEnhanceTemplate?.instructions
+                                    Task { @MainActor in
+                                        await self.summarizeStoppedNote(
+                                            url: url, notes: "", transcript: transcript,
+                                            existingTasks: [], template: template,
+                                            allowCanvas: false)
+                                    }
+                                }
+                                return url
+                            })
+                    .transition(.opacity)
+                }
+            }
+            // The top fade reaches up under the toolbar. Clip it to the card so
+            // a square cover cannot cut through the rounded top or wash the
+            // tasks column. Top and bottom only: ignoring the trailing edge is
+            // what slides the note underneath that column.
+            .mask {
+                RoundedRectangle(cornerRadius: DetailPanel.radius, style: .continuous)
+                    .padding(DetailPanel.insets)
+                    .ignoresSafeArea(edges: [.top, .bottom])
+            }
     }
 
     /// The trailing column: the template builder, or the glossary's suggestions and
     /// all-terms list. One at a time — `openTemplates` / `openGlossary` / `askAI`
     /// close each other, since they all want this same slot.
     @ViewBuilder private var dockedColumn: some View {
-        if dockedColumnWidth > 0 {
-            dockedColumnContent
-                // Full height, level with the sidebar's panel and the note's, which
-                // puts this column's header row up under the transparent title bar.
-                // Its title can live there because text needs no clicks; the close
-                // button cannot, so it is a toolbar item instead — up there the
-                // window's drag region swallows anything of ours.
-                .ignoresSafeArea(edges: .top)
-                .background {
-                    DetailPanel.surface
-                        .padding(.vertical, DetailPanel.top)
-                        .padding(.trailing, DetailPanel.trailing)
-                        .ignoresSafeArea(edges: [.top, .bottom])
-                }
-        }
+        dockedColumnContent
+            .frame(maxHeight: .infinity, alignment: .top)
+            .background {
+                // Same card as the note: the liquid-glass page shows in the
+                // margin, and the top, bottom, and window edge line up with it.
+                // Leading stays flush so the gutter is only the note's own.
+                DetailPanel.surface
+                    .padding(EdgeInsets(
+                        top: DetailPanel.top,
+                        leading: 0,
+                        bottom: DetailPanel.bottom,
+                        trailing: DetailPanel.trailing))
+                    .ignoresSafeArea(edges: [.top, .bottom])
+            }
+    }
+
+    private var requestedDock: DockedKind? {
+        if showNoteTasks, selectedSavedURL != nil { return .tasks }
+        if showTemplates { return .templates }
+        if showAllTerms || !pendingCandidates.isEmpty { return .glossary }
+        return nil
     }
 
     @ViewBuilder private var dockedColumnContent: some View {
-        Group {
-            if showNoteTasks, let url = selectedSavedURL {
+        switch requestedDock {
+        case .tasks:
+            if let url = selectedSavedURL {
                 NoteTasksPanel(url: url, store: store, onClose: closeNoteTasks)
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
-            } else if showTemplates {
-                EnhanceTemplatePanel(
-                    templates: enhanceTemplates,
-                    selectedID: $selectedEnhanceTemplateID,
-                    editingID: $editingEnhanceTemplateID,
-                    onClose: closeTemplates)
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
-            } else if showAllTerms || !pendingCandidates.isEmpty {
-                GlossaryPanel(mode: showAllTerms ? .allTerms : .suggestions,
-                              candidates: $pendingCandidates,
-                              glossary: glossary,
-                              currentNoteURL: selectedSavedURL,
-                              onClose: closeGlossary)
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
             }
+        case .templates:
+            EnhanceTemplatePanel(
+                templates: enhanceTemplates,
+                selectedID: $selectedEnhanceTemplateID,
+                editingID: $editingEnhanceTemplateID,
+                onClose: closeTemplates)
+        case .glossary:
+            GlossaryPanel(mode: showAllTerms ? .allTerms : .suggestions,
+                          candidates: $pendingCandidates,
+                          glossary: glossary,
+                          currentNoteURL: selectedSavedURL,
+                          onClose: closeGlossary)
+        case nil:
+            EmptyView()
         }
+    }
+
+    /// How far the Transcript / Notes switcher shifts so it stays over the note
+    /// once a column is docked. The toolbar centers that control on the detail,
+    /// which includes the column, so half the column brings it back onto the note.
+    private var noteToolbarShift: CGFloat {
+        guard dockedColumnWidth > 0 else { return 0 }
+        return -dockedColumnWidth / 2
+    }
+
+    /// Transcribe is laid out just left of the close button. Shifting by the
+    /// column width lands it on the note/tasks seam; pulling back 32pt leaves
+    /// it inside the note's top-right corner.
+    private var middleCornerShift: CGFloat {
+        guard dockedColumnWidth > 0 else { return 0 }
+        return -dockedColumnWidth + 32
     }
 
     /// Width the docked column takes, gutter included. The toolbar lays its items out
     /// across the whole window, so the ones that belong to the note shift by this to
     /// stay over the note rather than stranded above the panel.
     private var dockedColumnWidth: CGFloat {
-        // Tasks belong to a note, so the column goes with it: Setup, Tasks and the
-        // live view have none, and an empty column would be left behind.
-        if showNoteTasks && selectedSavedURL != nil {
-            return NoteTasksPanel.width + DetailPanel.trailing
+        switch requestedDock {
+        case .tasks: return NoteTasksPanel.width + DetailPanel.trailing
+        case .templates: return EnhanceTemplatePanel.width + DetailPanel.trailing
+        case .glossary: return GlossaryPanel.width + DetailPanel.trailing
+        case nil: return 0
         }
-        if showTemplates { return EnhanceTemplatePanel.width + DetailPanel.trailing }
-        if showAllTerms || !pendingCandidates.isEmpty {
-            return GlossaryPanel.width + DetailPanel.trailing
-        }
-        return 0
     }
 
     private var presentedContent: some View {
         navigationContent
             .toolbarBackground(.hidden, for: .windowToolbar)
             .background(WindowConfigurator())
-            // Compact also pins the height so the idle window always returns to the
-            // same shape; expanded keeps whatever height the user dragged it to.
-            .background(WindowSizer(targetWidth: isCompact ? 300 : 1000,
-                                    targetHeight: isCompact ? 560 : nil))
+            // Compact pins both dimensions. Expanded opens as an A4 page while it
+            // is still the short rail height, then keeps a height the user dragged.
+            .background(WindowSizer(targetWidth: isCompact ? WindowSizer.compactWidth : WindowSizer.pageWidth,
+                                    targetHeight: isCompact ? WindowSizer.compactHeight : nil,
+                                    pageHeight: isCompact ? nil : WindowSizer.pageHeight))
             .background(SidebarToggleBezel(hidden: liquidGlass,
                                            visibility: columnVisibility))
             // Enforce a readable width floor (compact rail may stay narrow). This
             // drives the window minimum via `.windowResizability(.contentMinSize)`.
-            .frame(minWidth: isCompact ? 300 : 500, maxWidth: .infinity,
-                   maxHeight: .infinity)
+            .frame(minWidth: isCompact ? WindowSizer.compactWidth : WindowSizer.pageWidth,
+                   maxWidth: .infinity, maxHeight: .infinity)
             // Hidden ⌘F trigger.
             .background(
                 Button("", action: activateSearch)
@@ -349,9 +481,6 @@ struct ContentView: View {
         .onChange(of: notchEnabled) { _, enabled in
             NotchController.shared.setEnabled(enabled)
         }
-        .onChange(of: speakerNamesEnabled) { _, enabled in
-            if enabled { requestSpeakerAccessibilityIfNeeded() }
-        }
         .onChange(of: liquidGlass) { _, _ in
             NotchController.shared.refresh()
         }
@@ -361,31 +490,25 @@ struct ContentView: View {
         .onChange(of: notchModel.confirmRecordTick) { _, _ in
             // Consent was given in the notch, so start directly rather than
             // presenting the main-window consent again.
-            selection = .liveCurrent
+            nav.item = .liveCurrent
             pane = .transcript
             confirmRecordingStart(.newSession)
+        }
+        .onChange(of: notchModel.badgeShowsConsent) { _, show in
+            if show { warmConsentCapture() }
+        }
+        .onChange(of: notchModel.mode) { _, mode in
+            if case .consent = mode { warmConsentCapture() }
         }
         .onChange(of: isCompact) { _, compact in
             if compact { columnVisibility = .all }
         }
-        .onChange(of: selection) { _, newValue in
-            // Glossary suggestions belong to the note that produced them. Close
-            // the inbox before a different note can become the apply/dismiss target.
-            // The all-terms list stays: it belongs to no note, and closing Setup
-            // restores a selection, which would otherwise shut it as it opened.
-            pendingCandidates = []
-            notesSync.lastError = nil
-            // Opening a saved note ends the "new note" compose state, so a later
-            // return to idle collapses to the compact window as usual.
-            if case .session = newValue {
-                composingNew = false
-                showSetup = false
-                setupReturnSelection = nil
-                showTasks = false
-                tasksReturnSelection = nil
-            }
-            // Drop the autofocus flag once the user moves to a different note.
-            if case .session(let u) = newValue, u != justPromotedURL { justPromotedURL = nil }
+        .onChange(of: capture.isActive) { _, active in
+            // A recording that saved nothing used to fall through to the empty
+            // rail, which reads as the window having died.
+            guard !active, nav.item == .liveCurrent, capture.entries.isEmpty,
+                  !composingNew, pendingRecordingStart == nil else { return }
+            nav.item = .home
         }
         .onChange(of: capture.notes) { _, newValue in
             promoteIfNeeded(newValue)
@@ -399,8 +522,17 @@ struct ContentView: View {
             }
         }
         .onReceive(store.$groups) { _ in
-            if search.isActive { search.rebuild(from: indexFiles) }
+            search.rebuild(from: indexFiles)
             if showAI { engine.rebuild(from: indexFiles) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .threadOpenStartedMeeting)) { note in
+            guard let url = note.object as? URL else { return }
+            showTasks = false
+            tasksReturnSelection = nil
+            showSetup = false
+            setupReturnSelection = nil
+            pane = .transcript
+            nav.item = .session(url)
         }
         .onReceive(NotificationCenter.default.publisher(for: .threadSessionDidPersist)) { note in
             guard notesSyncEnabled, notesSync.folderReady else { return }
@@ -418,42 +550,125 @@ struct ContentView: View {
         }
         // Warm the model when a saved note opens so hitting Enhance isn't a cold
         // start.
-        .onChange(of: isViewingSaved) { _, saved in
-            if saved { engine.prewarm() }
-        }
         .onAppear(perform: configureApp)
+        .task {
+            languageChoices = await NoteLanguages.choices()
+        }
     }
 
-    /// Explains the Accessibility requirement once, when the user first turns on
-    /// experimental speaker names, then hands off to macOS's own prompt. Declining
-    /// just leaves names unresolved — transcription is unaffected.
-    private func requestSpeakerAccessibilityIfNeeded() {
-        guard !AXIsProcessTrusted() else { return }
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = "Identify speakers"
-        alert.informativeText =
-            "Allow Accessibility so Thread can read the meeting window (Zoom, "
-            + "Google Meet, Microsoft Teams) to label who's speaking. Thread only "
-            + "reads names and never clicks anything. This feature is experimental "
-            + "and may miss or mislabel speakers."
-        alert.addButton(withTitle: "Continue")
-        alert.addButton(withTitle: "Not Now")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let options = [
-            kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true
-        ] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
+    /// The notepad button asked to show the recording. Selection's own change
+    /// would otherwise open a saved note on Notes.
+    @State private var openingRecordingNote = false
+
+    /// Runs when the open row changes. Writing the same flags again does not
+    /// rebuild the window, so note-to-note only swaps the page.
+    private func applySelectionChange(_ oldValue: SidebarItem?, _ newValue: SidebarItem?) {
+        loadExtraLanguages(for: newValue)
+        let kind = NoteNavigation.kind(of: newValue)
+        if kind != selectionKind { selectionKind = kind }
+        // Glossary suggestions belong to the note that produced them. Close
+        // the inbox before a different note can become the apply/dismiss target.
+        // The all-terms list stays: it belongs to no note, and closing Setup
+        // restores a selection, which would otherwise shut it as it opened.
+        pendingCandidates = []
+        notesSync.lastError = nil
+        // Opening a saved note ends the "new note" compose state, so a later
+        // return to idle collapses to the compact window as usual.
+        if newValue == .tasks, oldValue != .tasks {
+            tasksReturnSelection = oldValue
+            composingNew = false
+            showSetup = false
+            setupReturnSelection = nil
+            showAI = false
+            showTasks = true
+        }
+        if case .session(let url) = newValue {
+            composingNew = false
+            showSetup = false
+            setupReturnSelection = nil
+            showTasks = false
+            tasksReturnSelection = nil
+            pane = openingRecordingNote && store.seriesDisplayName(of: url) == nil ? .transcript : .notes
+            openingRecordingNote = false
+        }
+        if newValue == .liveCurrent, capture.isActive {
+            pane = .transcript
+        }
+        if newValue == .home || newValue == .templates {
+            composingNew = false
+            showSetup = false
+            setupReturnSelection = nil
+            showTasks = false
+            tasksReturnSelection = nil
+            showAI = false
+            showTemplates = false
+            showAllTerms = false
+        }
+        if oldValue == .templates, newValue != .templates {
+            editingEnhanceTemplateID = nil
+        }
+        // Drop the autofocus flag once the user moves to a different note.
+        if case .session(let u) = newValue, u != justPromotedURL { justPromotedURL = nil }
+    }
+
+    /// Fresh window, nothing transcribing: open on Home. Not while a start or
+    /// the consent screen is in progress, or the record button looks like it died.
+    private func showHomeIfIdle() {
+        guard !capture.isActive, !capture.isStarting, pendingRecordingStart == nil else { return }
+        nav.item = .home
+        showTasks = false
+        showSetup = false
+        composingNew = false
+    }
+
+    /// Notepad button during a recording: open the note being written, on the
+    /// transcript. An append opens that saved note. A new recording opens the live one.
+    private func revealRecordingNote() {
+        guard notchModel.revealRecordingNote, capture.isActive else { return }
+        openingRecordingNote = capture.appendTarget != nil
+        showAI = false
+        showSetup = false
+        showTasks = false
+        showNoteTasks = false
+        composingNew = false
+        if let url = capture.appendTarget {
+            nav.item = .session(url)
+        } else {
+            nav.item = .liveCurrent
+        }
+        pane = .transcript
+        notchModel.revealRecordingNote = false
     }
 
     private func configureApp() {
+        liquidGlass = true
+        if selectedEnhanceTemplateID.isEmpty, let id = enhanceTemplates.overviewID {
+            selectedEnhanceTemplateID = id.uuidString
+        }
         AppAppearance.applyColorScheme()
         NotchController.shared.attach(capture: capture, engine: engine, store: store)
         NotchController.shared.setEnabled(notchEnabled)
-        engine.prewarm()
         // Live spelling correction: learned glossary terms self-correct in the
         // transcript as it streams in.
-        capture.correct = { glossary.correct($0) }
+        capture.correct = { glossary.correctMeeting($0, extraLanguageIDs: capture.peerLocaleIDs) }
+        DictationNotchSession.shared.correct = { text, learn in
+            glossary.hear(text, learn: learn)
+        }
+        DictationNotchSession.shared.stripFillers = { glossary.stripFillers(from: $0) }
+        DictationNotchSession.shared.learnSpelling = { spoken, spelled in
+            guard Glossary.isEnabled else { return }
+            guard spoken.caseInsensitiveCompare(spelled) != .orderedSame else { return }
+            glossary.accept(GlossaryCandidate(
+                canonical: spelled,
+                variant: spoken,
+                count: 1,
+                contexts: []
+            ))
+        }
+        search.rebuild(from: indexFiles)
+        loadExtraLanguages()
+        showHomeIfIdle()
+        revealRecordingNote()
         capture.onFinish = { title, entries, notes in
             // Appending into an existing session: rebuild that file as
             // existing + a new timed segment. No new file, and no auto-enhance
@@ -464,42 +679,44 @@ struct ContentView: View {
                                     entries: entries,
                                     start: capture.startedAt ?? Date(),
                                     end: Date())
-                store.applyTextTransform({ glossary.correct($0) }, to: target)
+                store.applyTextTransform({ glossary.correctMeeting($0, extraLanguageIDs: capture.peerLocaleIDs) }, to: target)
                 NotificationCenter.default.post(name: .threadSessionDidPersist, object: target)
+                // Another recording on a note that already exists. Summarize it.
+                // Do not create a canvas. That is only for a new note.
+                guard !entries.isEmpty else { return }
+                let templateInstructions = selectedEnhanceTemplate?.instructions
+                let spoken = glossary.correctMeeting(Self.spokenTranscript(entries), extraLanguageIDs: capture.peerLocaleIDs)
+                Task { @MainActor in
+                    await self.summarizeStoppedNote(url: target,
+                                                    notes: store.loadNotes(target),
+                                                    transcript: spoken,
+                                                    existingTasks: store.loadTasks(target),
+                                                    template: templateInstructions,
+                                                    allowCanvas: false)
+                }
                 return
             }
             let started = capture.startedAt
             guard let url = store.finishLive(title: title, entries: entries, notes: notes,
                                              start: started, end: Date()) else { return }
+            nav.item = .session(url)
+            pane = .transcript
+            composingNew = false
             // Clean the freshly-stored transcript with everything learned so
             // far, so the saved record (not just the summary) reads correctly.
-            store.applyTextTransform({ glossary.correct($0) }, to: url)
+            let extras = capture.peerLocaleIDs
+            store.applyTextTransform({ glossary.correctMeeting($0, extraLanguageIDs: extras) }, to: url)
             // Auto-enhance the just-finished session's notes in the background.
-            let rawTranscript = entries
-                .map { entry -> String in
-                    if let n = entry.speakerName,
-                       !n.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        return "\(n): \(entry.text)"
-                    }
-                    return "\(entry.speaker.rawValue): \(entry.text)"
-                }
-                .joined(separator: "\n")
-            let transcript = glossary.correct(rawTranscript)
+            guard !entries.isEmpty else { return }
+            let transcript = glossary.correctMeeting(Self.spokenTranscript(entries), extraLanguageIDs: extras)
             let templateInstructions = selectedEnhanceTemplate?.instructions
             Task { @MainActor in
-                if let enhanced = await engine.enhance(
-                    notes: notes,
-                    transcript: transcript,
-                    customInstructions: templateInstructions
-                ) {
-                    let split = SessionStore.splitActionItems(from: enhanced.notesMarkdown)
-                    let extracted = enhanced.actionItems ?? []
-                    let tasks = SessionStore.mergeTasks(
-                        new: split.tasks + extracted,
-                        existing: []
-                    )
-                    store.saveNotesAndTasks(url, notes: split.notes, tasks: tasks)
-                }
+                await self.summarizeStoppedNote(url: url,
+                                                notes: notes,
+                                                transcript: transcript,
+                                                existingTasks: [],
+                                                template: templateInstructions,
+                                                allowCanvas: true)
             }
         }
         capture.onAutosave = { title, entries, notes in
@@ -520,10 +737,48 @@ struct ContentView: View {
                                       isRecording: capture.isActive)
     }
 
+    /// Speaker lines for a recording that just stopped.
+    private static func spokenTranscript(_ entries: [TranscriptEntry]) -> String {
+        entries.map { entry -> String in
+            if let name = entry.speakerName,
+               !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "\(name): \(entry.text)"
+            }
+            return "\(entry.speaker.rawValue): \(entry.text)"
+        }.joined(separator: "\n")
+    }
+
+    /// Writes the summary, then optionally creates a canvas or sends a Slack DM.
+    /// Canvas creation is only offered for a new note.
+    private func summarizeStoppedNote(url: URL, notes: String, transcript: String,
+                                      existingTasks: [TaskItem], template: String?,
+                                      allowCanvas: Bool) async {
+        isEnhancing = true
+        let enhanced = await engine.enhance(
+            notes: notes,
+            transcript: transcript,
+            customInstructions: template
+        )
+        isEnhancing = false
+        guard let enhanced else { return }
+        let split = SessionStore.splitActionItems(from: enhanced.notesMarkdown)
+        let merged = SessionStore.mergeTasks(
+            new: split.tasks + (enhanced.actionItems ?? []),
+            existing: existingTasks
+        )
+        store.saveNotesAndTasks(url, notes: split.notes, tasks: merged)
+        NotificationCenter.default.post(name: .threadTasksDidChange, object: url)
+        let title = url.deletingPathExtension().lastPathComponent
+        await SlackCanvasPush.followUp(url: url, title: title, summary: split.notes,
+                                       store: store, allowCreate: allowCanvas)
+    }
+
     /// Flattened file list handed to the search index.
     private var indexFiles: [(url: URL, folder: String, date: Date)] {
         store.groups.flatMap { group in
-            group.files.map { (url: $0.url, folder: group.name, date: $0.modified) }
+            group.files.map {
+                (url: $0.url, folder: store.isInbox(group.folderURL) ? "" : group.name, date: $0.modified)
+            }
         }
     }
 
@@ -545,13 +800,386 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var detail: some View {
-        if showTasks {
-            tasksDetail
-        } else if showSetup {
-            setupDetail
-        } else {
-            sessionDetail
+        Group {
+            if nav.item == .tasks || showTasks {
+                tasksDetail
+            } else if showSetup {
+                setupDetail
+            } else if nav.item == .home {
+                homeDetail
+            } else if nav.item == .templates {
+                TemplatesLibrary(templates: enhanceTemplates,
+                                 selectedID: $selectedEnhanceTemplateID,
+                                 editingID: $editingEnhanceTemplateID)
+            } else {
+                sessionDetail
+            }
         }
+        .background {
+            MeetingNotchBridge(meetings: meetings, notch: notchModel,
+                               onRevealRecording: revealRecordingNote)
+        }
+    }
+
+    @AppStorage("thread.hasSeenOnboarding") private var hasSeenOnboarding = false
+    @AppStorage("thread.lastSeenRelease") private var lastSeenRelease = ""
+
+    private var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.02"
+    }
+
+    /// Onboarding the first time the app is opened. Finishing it reveals the
+    /// release page for this version, once. Later versions show that page again.
+    private var homeCover: HomeIntroPage.Kind? {
+        if !hasSeenOnboarding { return .onboarding }
+        if lastSeenRelease != appVersion { return .release }
+        return nil
+    }
+
+    private func dismissHomeCover() {
+        if !hasSeenOnboarding {
+            hasSeenOnboarding = true
+        } else {
+            lastSeenRelease = appVersion
+        }
+    }
+
+    /// Home. The greeting and the five-session list stay put; the paragraph
+    /// under the name is a separate summary of those five lines. A first-run
+    /// or release page replaces that until it is finished.
+    @ViewBuilder private var homeDetail: some View {
+        if let cover = homeCover {
+            HomeIntroPage(kind: cover, version: appVersion, name: greetingName,
+                          onDone: dismissHomeCover)
+        } else {
+            homeLibrary
+        }
+    }
+
+    private var homeLibrary: some View {
+        GeometryReader { geo in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Hi \(greetingName),")
+                            .font(.system(size: 28, weight: .bold))
+                        Text(homeOverview.isEmpty ? " " : homeOverview)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !calendar.isConnected {
+                            connectCalendarPill
+                                .padding(.top, 6)
+                        }
+                    }
+                    .frame(width: geo.size.width * 0.8, alignment: .leading)
+
+                    if calendar.isConnected {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Today")
+                                .font(.system(size: 13, weight: .semibold))
+                            TimelineView(.periodic(from: .now, by: 30)) { _ in
+                            if let error = calendar.lastError, calendar.events.isEmpty {
+                                Text(error)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.secondary)
+                            } else if calendar.includedCount == 0 {
+                                Text("No calendars are selected.")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.secondary)
+                            } else if remainingToday.isEmpty {
+                                Text(callsToday.isEmpty ? "Nothing on your calendar today." : "Nothing else today.")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                todayEvents
+                            }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    if !homeMeetings.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Recent Meetings")
+                                .font(.system(size: 13, weight: .semibold))
+                            recentSessionsList
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(.leading, 32)
+                .padding(.trailing, 28)
+                .padding(.top, 4)
+                .padding(.bottom, 8)
+            }
+            .contentMargins(.bottom, 58, for: .scrollContent)
+            .onScrollGeometryChange(for: Bool.self) { geo in
+                geo.contentOffset.y > 12
+            } action: { _, scrolled in
+                homeScrolledFromTop = scrolled
+            }
+            .overlay(alignment: .top) {
+                if homeScrolledFromTop {
+                    HomeEdgeFade(edge: .top)
+                        .frame(height: 48)
+                        .transition(.opacity)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                HomeEdgeFade(edge: .bottom)
+                    .frame(height: 40)
+            }
+            .overlay(alignment: .bottom) {
+                homeAskBar
+                    .padding(.bottom, 12)
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+        }
+        .clippedToDetailPanel()
+        .detailPanelBackground()
+        .navigationTitle("")
+        .task(id: recentSessionsKey) { await loadHome() }
+        .task { await calendar.refreshEvents() }
+    }
+
+    /// Same outline capsule as the note chips. Shown until Calendar is connected.
+    private var connectCalendarPill: some View {
+        Button(action: calendar.connect) {
+            HStack(spacing: 5) {
+                Text("📅")
+                Text("Connect")
+                    .font(.system(size: 13))
+            }
+            .modifier(OutlineChip())
+            .background {
+                if hoveringCalendarConnect {
+                    Capsule().fill(Color.primary.opacity(0.06))
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(calendar.isBusy)
+        .onHover { hoveringCalendarConnect = $0 }
+        .accessibilityLabel("Connect calendar")
+    }
+
+    /// First word of the Mac account name, for the Home greeting.
+    private var greetingName: String {
+        let full = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+        let first = full.split(separator: " ").first.map(String.init) ?? ""
+        return first.isEmpty ? "there" : first
+    }
+
+    /// Changes when the library's files change, not when we sort them.
+    private var recentSessionsKey: String {
+        store.groups
+            .flatMap(\.files)
+            .map(\.url.path)
+            .sorted()
+            .joined(separator: "\n")
+    }
+
+    /// Today's events that have a video call.
+    private var callsToday: [CalendarEventItem] {
+        calendar.events.filter { $0.join != nil }
+    }
+
+    /// Calls happening now or still to come. Ended ones, and events with no video link, stay off Home.
+    private var remainingToday: [CalendarEventItem] {
+        let now = Date()
+        return callsToday.filter { $0.end > now }
+    }
+
+    private var todayEvents: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(remainingToday.enumerated()), id: \.element.id) { index, event in
+                if index > 0 {
+                    Rectangle()
+                        .fill(.primary.opacity(0.12))
+                        .frame(height: 1)
+                }
+                HomeCalendarEventRow(
+                    event: event,
+                    expanded: expandedCalendarEventID == event.id,
+                    toggle: {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            expandedCalendarEventID = expandedCalendarEventID == event.id ? nil : event.id
+                        }
+                    },
+                    onJoin: { joinCalendar(event) },
+                    onTakeNotes: { takeNotesCalendar(event) }
+                )
+            }
+        }
+    }
+
+    /// One list. Newest meeting on top, the one before it underneath.
+    private var recentSessionsList: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(homeMeetings.enumerated()), id: \.element.id) { index, meeting in
+                if index > 0 {
+                    Rectangle()
+                        .fill(.primary.opacity(0.12))
+                        .frame(height: 1)
+                }
+                Button {
+                    pane = .notes
+                    nav.item = .session(meeting.url)
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(meeting.title)
+                                .font(.system(size: 13, weight: .semibold))
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            Text(meeting.when.formatted(date: .abbreviated, time: .shortened))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                        Text(meeting.line)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func loadHome() async {
+        let files = store.groups.flatMap(\.files).filter { !$0.isSeriesDocument }.map {
+            (url: $0.url, title: $0.title, modified: $0.modified)
+        }
+        let seriesTag = SessionStore.seriesTag
+        let meetings = await Task.detached(priority: .utility) { () -> [HomeMeeting] in
+            files.compactMap { file in
+                let text = (try? String(contentsOf: file.url, encoding: .utf8)) ?? ""
+                if text.contains(seriesTag) { return nil }
+                let when = HomeCopy.meetingDate(in: text, title: file.title) ?? file.modified
+                let line = HomeCopy.firstSentence(in: SessionStore.components(of: text).notes)
+                return HomeMeeting(
+                    url: file.url,
+                    title: file.title,
+                    when: when,
+                    line: line.isEmpty ? file.title : line
+                )
+            }
+            .sorted { $0.when > $1.when }
+            .prefix(5)
+            .map { $0 }
+        }.value
+        if Task.isCancelled { return }
+        homeMeetings = meetings
+        await loadHomeOverview(meetings)
+    }
+
+    /// A second pass: one paragraph about the five lines, not the lines themselves.
+    private func loadHomeOverview(_ meetings: [HomeMeeting]) async {
+        guard !meetings.isEmpty else {
+            homeOverview = "Sessions you save will show up here."
+            return
+        }
+        let lines = meetings.map {
+            "\($0.title), \($0.when.formatted(date: .abbreviated, time: .shortened)): \($0.line)"
+        }
+        if let summary = await engine.summarizeRecentSessions(lines), !Task.isCancelled {
+            homeOverview = summary
+        } else if !Task.isCancelled {
+            homeOverview = "Your last \(meetings.count) sessions are listed below."
+        }
+    }
+
+    /// The ask field on Home. The suggestions sit above it until a conversation
+    /// starts. The conversation still opens in the panel above it.
+    private var homeAskBar: some View {
+        VStack(spacing: 8) {
+            if !showAI {
+                homeSuggestions
+                homeAskField
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var homeSuggestions: some View {
+        HStack(spacing: 6) {
+            homeSuggestion("Import transcript") {
+                askSeed = AIPanel.importPrompt
+                showAI = true
+            }
+            homeSuggestion("Open tasks") {
+                askSeed = AIPanel.tasksPrompt
+                showAI = true
+            }
+            homeSuggestion("Recent decisions") {
+                askSeed = AIPanel.decisionsPrompt
+                showAI = true
+            }
+        }
+    }
+
+    private func homeSuggestion(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .glassEffect(AppAppearance.glass(), in: .capsule)
+                .overlay {
+                    Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var homeAskField: some View {
+        HStack(spacing: 10) {
+            AIInputField(text: $homeAsk,
+                         placeholder: "Ask anything",
+                         focusTick: homeAskFocus,
+                         onSubmit: submitHomeAsk,
+                         onBackspaceEmpty: {},
+                         onFocus: { homeAskFocused = true },
+                         onBlur: {
+                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                                 homeAskFocused = false
+                             }
+                         })
+            Button(action: submitHomeAsk) {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 26, height: 26)
+                    .background(Circle().fill(Color.accentColor))
+            }
+            .buttonStyle(.plain)
+            .disabled(homeAsk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .opacity(homeAsk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.4 : 1)
+        }
+        .frame(width: NoteAskBar.width)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .glassEffect(AppAppearance.glass(interactive: true), in: .capsule)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func submitHomeAsk() {
+        let text = homeAsk.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        homeAsk = ""
+        homeAskFocused = false
+        askSeed = text
+        showAI = true
     }
 
     /// The central Tasks surface — all tasks across every note, grouped by
@@ -587,88 +1215,13 @@ struct ContentView: View {
         .onExitCommand(perform: closeSetup)
     }
 
+
     @ViewBuilder private var setupContent: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Appearance")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
                 .textCase(.uppercase)
-
-            HStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Liquid Glass")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text(liquidGlass
-                         ? "Clearer, more fluid surfaces that reveal the blurred desktop."
-                         : "Tinted glass with stronger contrast and readability.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 16)
-                Toggle("Liquid Glass", isOn: $liquidGlass)
-                    .labelsHidden()
-                    .toggleStyle(SetupToggleStyle())
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .glassEffect(AppAppearance.glass(), in: .rect(cornerRadius: 14))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(.primary.opacity(0.1), lineWidth: 1)
-            }
-
-            HStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Notch")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text("Show a Liquid Glass panel that hugs your MacBook's notch.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 16)
-                Toggle("Notch", isOn: $notchEnabled)
-                    .labelsHidden()
-                    .toggleStyle(SetupToggleStyle())
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .glassEffect(AppAppearance.glass(), in: .rect(cornerRadius: 14))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(.primary.opacity(0.1), lineWidth: 1)
-            }
-
-            HStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 8) {
-                        Text("Speaker names")
-                            .font(.system(size: 13, weight: .semibold))
-                        Text("Experimental")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.accentColor.opacity(0.15), in: .capsule)
-                    }
-                    Text("Detect who's speaking from the meeting window (Zoom, Google Meet, Microsoft Teams). Still rough — names can be missed or mislabeled.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 16)
-                Toggle("Speaker names", isOn: $speakerNamesEnabled)
-                    .labelsHidden()
-                    .toggleStyle(SetupToggleStyle())
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .glassEffect(AppAppearance.glass(), in: .rect(cornerRadius: 14))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(.primary.opacity(0.1), lineWidth: 1)
-            }
 
             HStack(spacing: 16) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -697,6 +1250,13 @@ struct ContentView: View {
                     .strokeBorder(.primary.opacity(0.1), lineWidth: 1)
             }
 
+            Text("Meeting Context")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+
+            MeetingContextCard()
+
             Text("Bring Your Own Keys")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
@@ -704,7 +1264,7 @@ struct ContentView: View {
 
             BringYourOwnLLMSettings()
 
-            Text("Apple Notes")
+            Text("Integration")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
                 .textCase(.uppercase)
@@ -764,19 +1324,6 @@ struct ContentView: View {
                     .strokeBorder(.primary.opacity(0.1), lineWidth: 1)
             }
 
-            Text("Glossary")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .textCase(.uppercase)
-
-            glossarySettings
-
-            Text("Enhance Templates")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .textCase(.uppercase)
-
-            enhanceTemplateSettings
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -877,109 +1424,19 @@ struct ContentView: View {
         }
     }
 
-    /// A summary and a way in, like the templates section below: terms are reviewed
-    /// in the right-side panel, which is also where a post-enhance suggestion is
-    /// accepted. Listing them here as well left two editors over the same data.
-    private var glossarySettings: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack {
-                    Text("Learned Terms")
-                        .font(.system(size: 13, weight: .semibold))
-                    Spacer()
-                    Text("\(glossary.terms.count)")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
-                        .monospacedDigit()
-                }
-                Text("Approved corrections Thread applies to live transcripts and notes.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-
-            Divider().opacity(0.35)
-
-            HStack {
-                if glossary.terms.isEmpty {
-                    Text("Corrections you approve will appear here.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
-                }
-                Spacer()
-                Button("Review Terms") {
-                    closeSetup()
-                    openGlossary()
-                }
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.primary)
-                .buttonStyle(.plain)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .glassEffect(AppAppearance.glass(), in: .rect(cornerRadius: 14))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(.primary.opacity(0.1), lineWidth: 1)
-        }
-    }
-
-    /// Deliberately just a summary and a way in: templates are authored in the
-    /// right-side panel, beside the note whose wording they shape. Two editors over
-    /// the same data would drift.
-    private var enhanceTemplateSettings: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack {
-                    Text("Templates")
-                        .font(.system(size: 13, weight: .semibold))
-                    Spacer()
-                    Text("\(enhanceTemplates.templates.count)")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
-                        .monospacedDigit()
-                }
-                Text("Your own instructions, layered onto Thread's built-in Enhance rules.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-
-            Divider().opacity(0.35)
-
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("In use")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    Text(selectedEnhanceTemplateName)
-                        .font(.system(size: 12, weight: .semibold))
-                }
-                Spacer()
-                Button("Edit Templates") {
-                    closeSetup()
-                    openTemplates(creatingNew: false)
-                }
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.primary)
-                .buttonStyle(.plain)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .glassEffect(AppAppearance.glass(), in: .rect(cornerRadius: 14))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(.primary.opacity(0.1), lineWidth: 1)
-        }
-    }
 
     @ViewBuilder private var sessionDetail: some View {
-        switch selection ?? .liveCurrent {
+        switch selection ?? .home {
+        case .home, .tasks, .templates:
+            EmptyView()
         case .liveCurrent:
             SessionDetailView(capture: capture,
                               engine: engine,
                               pane: pane,
                               showStartOverlay: isCompact,
+                              extraLanguages: extraLanguageIDs,
+                              languageChoices: languageChoices,
+                              onExtraLanguages: commitExtraLanguages,
                               onStart: startCapture,
                               onSearch: nil,
                               onAI: isCompact ? askAI : nil,
@@ -988,7 +1445,8 @@ struct ContentView: View {
                               autofocusNotes: composingNew,
                               askURL: store.liveURL,
                               showsAsk: showsInlineAsk,
-                              askFocusRequest: askFocusTick)
+                              askFocusRequest: askFocusTick,
+                              consenting: pendingRecordingStart != nil)
         case .session(let url):
             SavedSessionView(url: url, store: store, pane: pane,
                              capture: capture,
@@ -1002,21 +1460,24 @@ struct ContentView: View {
                              insetPanel: !isCompact,
                              isEnhancing: $isEnhancing,
                              autofocusNotes: justPromotedURL == url,
+                             blankNoteURL: $blankNoteURL,
                              onEnhance: triggerEnhance,
                              onOpenTemplates: { creatingNew in openTemplates(creatingNew: creatingNew) },
                              tasksOpen: showNoteTasks,
                              onToggleTasks: toggleNoteTasks,
                              showsAsk: showsInlineAsk,
                              askFocusRequest: askFocusTick,
-                             onRename: { newURL in selection = .session(newURL) },
+                             consenting: pendingRecordingStart != nil,
+                             onRename: { newURL in nav.item = .session(newURL) },
+                             onOpenNote: { noteURL in
+                                 pane = .notes
+                                 nav.item = .session(noteURL)
+                             },
                              onCandidates: { found in
                                  guard !found.isEmpty else { return }
-                                 withAnimation(.easeInOut(duration: 0.25)) {
-                                     showAI = false
-                                     pendingCandidates = found
-                                 }
+                                 showAI = false
+                                 pendingCandidates = found
                              })
-                .id(url)
         }
     }
 
@@ -1044,94 +1505,65 @@ struct ContentView: View {
         }
 
         if showTasks && pendingRecordingStart == nil {
-            ToolbarItem(placement: .navigation) {
-                Button(action: closeTasks) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(width: 28, height: 28)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .glassEffect(
-                    AppAppearance.glass(interactive: true),
-                    in: .circle
-                )
-                .help("Back to session")
-                .accessibilityLabel("Back to session")
+            ToolbarItem(placement: .principal) {
+                taskFilterSwitcher
+                    .offset(y: toolbarGlyphDrop)
             }
             .sharedBackgroundVisibility(.hidden)
-
-            // Centered All / Open filter, mirroring the Transcript / Notes switcher.
-            ToolbarItem(placement: .principal) {
-                Picker("Filter", selection: $taskFilter) {
-                    Text("All").tag(TaskFilter.all)
-                    Text("Open").tag(TaskFilter.open)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-                .offset(y: toolbarGlyphDrop)
-            }
-            .sharedBackgroundVisibility(toolbarPillVisibility)
         }
 
         // In Setup / Tasks we hide the record button, the Transcript/Notes
         // switcher, and the enhance + chat buttons — the panel owns the surface.
         if !showSetup
             && !showTasks
-            && !isCompact
-            && pendingRecordingStart == nil {
+            && !isCompact {
             // Centered Transcript / Notes switcher. Half the column, since centring
             // is relative to the whole window: half of what the column takes puts it
-            // back in the middle of the note.
-            ToolbarItem(placement: .principal) {
-                paneSwitcher
-                    .offset(x: -dockedColumnWidth / 2, y: toolbarGlyphDrop)
+            // back in the middle of the note. Home is a blank page, so it has none.
+            if showsNoteSwitcher {
+                ToolbarItem(placement: .principal) {
+                    paneSwitcher
+                        .offset(x: noteToolbarShift, y: toolbarGlyphDrop)
+                }
+                // Own chrome so light mode still has a capsule; the system pill
+                // washes out against a light toolbar.
+                .sharedBackgroundVisibility(.hidden)
             }
-            // Own chrome so light mode still has a capsule; the system pill
-            // washes out against a light toolbar.
-            .sharedBackgroundVisibility(.hidden)
             // Enhance is not here: the template it will use and the button that runs
             // it live under the note's title, in `EnhanceBar`.
             //
             // Chat (Ask AI). Declared before Record so it sits to its left. Only
             // when the note isn't carrying its own ask bar at the foot of the panes.
-            if !showsInlineAsk {
+            if !noteOwnsAsk {
                 ToolbarItem(placement: .primaryAction) {
                     Button(action: askAI) {
                         Image(systemName: "message")
                     }
-                    .offset(x: -dockedColumnWidth, y: toolbarGlyphDrop)
+                    .offset(x: middleCornerShift, y: toolbarGlyphDrop)
                     .help("Ask AI")
                 }
                 .sharedBackgroundVisibility(toolbarPillVisibility)
             }
-            // Record owns the trailing edge in every state: on a saved note it
-            // appends a new segment to that session, on a live/new note it starts
-            // the first one. New Note lives in the sidebar, so the button under
-            // the cursor here never changes meaning.
-            ToolbarItem(placement: .primaryAction) {
-                Group {
-                    if isViewingSaved, let saved = selectedSavedURL {
-                        RecordButton(capture: capture, onStart: { startAppend(to: saved) })
-                    } else {
-                        RecordButton(capture: capture, onStart: startCapture)
+            // Transcribe stays in a corner: the window's when the note is full
+            // width, and the note's own top-right once Tasks takes the window edge.
+            if showsNoteRecord {
+                ToolbarItem(placement: .primaryAction) {
+                    HStack(spacing: 6) {
+                        NoteLanguageButton(selected: extraLanguageIDs,
+                                           choices: languageChoices,
+                                           onChange: commitExtraLanguages)
+                        noteRecordButton
                     }
+                    .padding(.trailing, 10)
+                    .offset(x: middleCornerShift, y: toolbarGlyphDrop)
                 }
-                .offset(x: -dockedColumnWidth, y: toolbarGlyphDrop)
+                .sharedBackgroundVisibility(toolbarPillVisibility)
             }
-            .sharedBackgroundVisibility(toolbarPillVisibility)
         }
 
-        // The docked column's close button. Its title sits in the column itself,
-        // but that top row is under the title bar, where only the toolbar can be
-        // clicked — so this half of the header lives here, above the column's
-        // trailing edge, on the same line as the title it belongs to.
         if dockedColumnWidth > 0 {
             ToolbarItem(placement: .primaryAction) {
                 Button(action: closeDockedColumn) {
-                    // Smaller than the toolbar's own glyphs: it reads as part of the
-                    // column's header rather than another action of the note's.
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
@@ -1151,6 +1583,72 @@ struct ContentView: View {
         } else {
             closeGlossary()
         }
+    }
+
+    /// All / Open, the same capsule as Transcript / Notes.
+    @ViewBuilder private var taskFilterSwitcher: some View {
+        let options = HStack(spacing: 2) {
+            taskFilterOption(.all, "All")
+            taskFilterOption(.open, "Open")
+        }
+        .padding(.horizontal, 3)
+        .padding(.vertical, 2)
+        if liquidGlass {
+            options.glassEffect(AppAppearance.glass(), in: .capsule)
+        } else {
+            options
+                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                .overlay {
+                    Capsule().strokeBorder(.primary.opacity(0.14), lineWidth: 1)
+                }
+        }
+    }
+
+    private func taskFilterOption(_ target: TaskFilter, _ title: String) -> some View {
+        let selected = taskFilter == target
+        return Button { taskFilter = target } label: {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(selected ? .primary : .secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background {
+                    if selected { Capsule().fill(Color.primary.opacity(0.12)) }
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
+    /// A series is a summary note. It has no transcript switcher.
+    private var viewingSeriesNote: Bool {
+        if case .session(let url) = nav.item {
+            return store.seriesDisplayName(of: url) != nil
+        }
+        return false
+    }
+
+    private var showsNoteSwitcher: Bool {
+        selection != .home && selection != .templates && !viewingSeriesNote
+    }
+
+    private var showsNoteRecord: Bool {
+        nav.item != .home && nav.item != .templates
+    }
+
+    @ViewBuilder private var noteRecordButton: some View {
+        Group {
+            if isViewingSaved {
+                RecordButton(capture: capture, onStart: {
+                    if case .session(let saved) = nav.item { startAppend(to: saved) }
+                })
+            } else {
+                RecordButton(capture: capture, onStart: startCapture)
+            }
+        }
+        .disabled(pendingRecordingStart != nil)
     }
 
     /// Transcript / Notes, hand-rolled rather than a segmented `Picker`: that style
@@ -1227,11 +1725,12 @@ struct ContentView: View {
     // MARK: - Actions
 
     private func triggerEnhance() {
+        engine.prewarm()
         enhanceTick += 1
     }
 
     private func startCapture() {
-        selection = .liveCurrent
+        nav.item = .liveCurrent
         pane = .transcript
         presentRecordingConsent(for: .newSession)
     }
@@ -1253,9 +1752,25 @@ struct ContentView: View {
             showAllTerms = false
             pendingRecordingStart = request
         }
+        warmConsentCapture()
+    }
+
+    /// Loads the speech recognizers while the consent card is up. A calendar Join
+    /// records into a new note, which has no extra languages yet.
+    private func warmConsentCapture() {
+        let ids: [String]
+        if notchModel.joinedFromCalendar {
+            ids = []
+        } else if case .append(let url) = pendingRecordingStart {
+            ids = store.extraLanguages(of: url)
+        } else {
+            ids = extraLanguageIDs
+        }
+        capture.warmForConsent(extraIDs: ids)
     }
 
     private func confirmRecordingStart(_ request: PendingRecordingStart) {
+        capture.peerLocaleIDs = extraLanguageIDs
         switch request {
         case .newSession:
             // A normal live recording never appends into an existing file.
@@ -1264,6 +1779,7 @@ struct ContentView: View {
         case .append(let url):
             capture.appendTarget = url
             capture.appendBaseTranscript = store.rawTranscript(of: url)
+            capture.peerLocaleIDs = store.extraLanguages(of: url)
         }
         // Enter the starting state before dismissing consent so compact-window
         // logic never observes an idle gap and begins shrinking.
@@ -1289,7 +1805,7 @@ struct ContentView: View {
         // resize's own animation rather than a shorter one of its own.
         withAnimation(WindowSizer.contentAnimation) {
             showAI = false
-            selection = nil
+            nav.item = nil
             showTasks = false
             tasksReturnSelection = nil
             showSetup = true
@@ -1301,31 +1817,27 @@ struct ContentView: View {
         setupReturnSelection = nil
         withAnimation(WindowSizer.contentAnimation) {
             showSetup = false
-            if selection == nil { selection = previous }
+            if nav.item == nil { nav.item = previous }
         }
     }
 
     private func openTasks() {
-        if showTasks {
+        if nav.item == .tasks {
             closeTasks()
             return
         }
         tasksReturnSelection = selection
         withAnimation(WindowSizer.contentAnimation) {
-            showAI = false
-            selection = nil
-            showSetup = false
-            setupReturnSelection = nil
-            showTasks = true
+            nav.item = .tasks
         }
     }
 
     private func closeTasks() {
-        let previous = tasksReturnSelection
+        let previous = tasksReturnSelection ?? .home
         tasksReturnSelection = nil
         withAnimation(WindowSizer.contentAnimation) {
             showTasks = false
-            if selection == nil { selection = previous }
+            nav.item = previous == .tasks ? .home : previous
         }
     }
 
@@ -1335,7 +1847,35 @@ struct ContentView: View {
         withAnimation(.easeInOut(duration: 0.2)) {
             showTasks = false
             pane = .notes
-            selection = .session(url)
+            nav.item = .session(url)
+        }
+    }
+
+    private func loadExtraLanguages(for item: SidebarItem? = nil) {
+        switch item ?? nav.item ?? .home {
+        case .session(let url):
+            extraLanguageIDs = store.extraLanguages(of: url)
+        case .liveCurrent:
+            extraLanguageIDs = NoteLanguages.lastUsed()
+        default:
+            break
+        }
+    }
+
+    private func commitExtraLanguages(_ ids: [String]) {
+        let defaultID = MeetingLanguageSetting.locale.identifier(.bcp47)
+        let cleaned = NoteLanguages.normalized(ids.filter { $0 != defaultID })
+        extraLanguageIDs = cleaned
+        NoteLanguages.setLastUsed(cleaned)
+        switch nav.item ?? .home {
+        case .session(let url):
+            store.setExtraLanguages(cleaned, on: url)
+        case .liveCurrent:
+            if let url = store.liveURL {
+                store.setExtraLanguages(cleaned, on: url)
+            }
+        default:
+            break
         }
     }
 
@@ -1345,20 +1885,66 @@ struct ContentView: View {
         showTasks = false
         tasksReturnSelection = nil
         capture.newSession()
-        selection = .liveCurrent
+        nav.item = .liveCurrent
         pane = .transcript
         composingNew = true
     }
 
-    /// Compact "New Note": expands into a blank, notes-only compose view with the
-    /// editor focused. The notes-only promotion saves it on the first keystroke.
+    /// Opens the meeting, writes a note for it, and asks to start transcription.
+    /// Meeting Detected stays down; this Join is the start.
+    private func joinCalendar(_ event: CalendarEventItem) {
+        guard let link = event.join else { return }
+        quietMeetingPrompt()
+        NSWorkspace.shared.open(link.url)
+        openEventNote(event)
+    }
+
+    /// The meeting is already open. Write the note and ask to start transcription.
+    /// The calendar row keeps Take Notes.
+    private func takeNotesCalendar(_ event: CalendarEventItem) {
+        quietMeetingPrompt()
+        openEventNote(event)
+    }
+
+    /// Puts a Meeting Detected or Meeting Starting card away so consent is asked once.
+    private func quietMeetingPrompt() {
+        meetings.quietNextDetection()
+        if case .meeting(.detected) = notchModel.mode {
+            notchModel.dismiss()
+        }
+        if case .meeting(.starting) = notchModel.mode {
+            notchModel.dismiss()
+        }
+    }
+
+    private func openEventNote(_ event: CalendarEventItem) {
+        guard let url = store.createEventNote(
+            title: event.title,
+            start: event.start,
+            people: event.participants
+        ) else { return }
+        showTasks = false
+        tasksReturnSelection = nil
+        showSetup = false
+        setupReturnSelection = nil
+        pane = .transcript
+        nav.item = .session(url)
+        presentRecordingConsent(for: .append(url))
+    }
+
+    /// Creates the note file first, then opens it. Typing happens in the saved
+    /// editor, so the first letter does not swap the page out from under the cursor.
     private func newNote() {
         showTasks = false
         tasksReturnSelection = nil
+        showSetup = false
         capture.newSession()
-        selection = .liveCurrent
+        guard let url = store.createEmptyNote() else { return }
+        blankNoteURL = url
+        justPromotedURL = url
         pane = .notes
-        composingNew = true
+        composingNew = false
+        nav.item = .session(url)
     }
 
     /// Notes-only flow: the moment a blank compose view has typed notes (and no
@@ -1372,56 +1958,34 @@ struct ContentView: View {
         guard let url = store.finishLive(title: capture.currentTitle, entries: [], notes: notes) else { return }
         pane = .notes
         justPromotedURL = url
-        selection = .session(url)
+        nav.item = .session(url)
         // Reset the live buffer so a later New (or recording) starts clean and
         // never writes back into this now-independent note.
         DispatchQueue.main.async { capture.newSession() }
     }
 
-    /// Toggle the AI prompt panel. Opening expands the window (via `isCompact`)
-    /// and floats the panel over whatever the detail area is showing.
+    /// Opens the conversation panel over the note. Home has its own field.
     private func askAI() {
+        if !showAI {
+            pendingCandidates = []
+            showAllTerms = false
+            showTemplates = false
+            showNoteTasks = false
+        }
         withAnimation(.easeInOut(duration: 0.2)) {
-            // Ask, the glossary and the template builder share the right side —
-            // only one at a time.
-            if !showAI {
-                pendingCandidates = []
-                showAllTerms = false
-                showTemplates = false
-                showNoteTasks = false
-            }
             showAI.toggle()
         }
     }
 
-    /// Toggle the all-terms glossary panel. Shares the right side with Ask, the
-    /// suggestion inbox and the template builder, so opening it closes those.
-    private func openGlossary() {
-        withAnimation(.easeInOut(duration: 0.2)) {
-            if showAllTerms {
-                showAllTerms = false
-            } else {
-                showAI = false
-                showTemplates = false
-                showNoteTasks = false
-                pendingCandidates = []
-                showAllTerms = true
-            }
-        }
-    }
-
     private func closeGlossary() {
-        withAnimation(.easeInOut(duration: 0.2)) {
-            if showAllTerms {
-                showAllTerms = false
-            } else {
-                pendingCandidates = []
-            }
+        if showAllTerms {
+            showAllTerms = false
+        } else {
+            pendingCandidates = []
         }
     }
 
-    /// Docks the Enhance template builder on the right. `creatingNew` adds a
-    /// template first and opens it expanded, so "New Template" needs one click.
+    /// Opens the Templates page. `creatingNew` adds one and lands in its editor.
     private func openTemplates(creatingNew: Bool) {
         if creatingNew {
             let id = enhanceTemplates.add()
@@ -1430,39 +1994,36 @@ struct ContentView: View {
         } else {
             editingEnhanceTemplateID = nil
         }
-        withAnimation(.easeInOut(duration: 0.2)) {
-            showAI = false
-            showAllTerms = false
-            showNoteTasks = false
-            pendingCandidates = []
-            showTemplates = true
-        }
+        showAI = false
+        showAllTerms = false
+        showNoteTasks = false
+        pendingCandidates = []
+        showTemplates = false
+        nav.item = .templates
     }
 
     private func closeTemplates() {
         editingEnhanceTemplateID = nil
-        withAnimation(.easeInOut(duration: 0.2)) { showTemplates = false }
+        showTemplates = false
     }
 
     /// Shows or hides the open note's tasks, driven by the chip beside the enhance
     /// bar. One control for both directions: the chip is where the count lives, so
     /// it is also where you go to put the list away.
     private func toggleNoteTasks() {
-        withAnimation(.easeInOut(duration: 0.2)) {
-            if showNoteTasks {
-                showNoteTasks = false
-            } else {
-                showAI = false
-                showTemplates = false
-                showAllTerms = false
-                pendingCandidates = []
-                showNoteTasks = true
-            }
+        if showNoteTasks {
+            showNoteTasks = false
+        } else {
+            showAI = false
+            showTemplates = false
+            showAllTerms = false
+            pendingCandidates = []
+            showNoteTasks = true
         }
     }
 
     private func closeNoteTasks() {
-        withAnimation(.easeInOut(duration: 0.2)) { showNoteTasks = false }
+        showNoteTasks = false
     }
 }
 
@@ -1472,26 +2033,31 @@ struct ContentView: View {
 /// sidebar's toolbar buttons into the window's overflow menu. Compact must not have
 /// one — the window is only 300pt wide there, and a minimum it can't honour makes
 /// AppKit squeeze the column to ~140pt, stranding a dead strip beside the list.
+private enum DockedKind: Equatable {
+    case tasks, templates, glossary
+}
+
 private struct SidebarColumnWidth: ViewModifier {
     let compact: Bool
 
-    // Compact floats the sidebar over a full-width detail, and in that mode the column
-    // modifier is ignored — without a saved divider the panel lands at ~140pt.
-    // Constraining the content is what actually sizes it. 232 leaves a ~68pt strip in
-    // the 300pt window, enough that the detail's glass button column clears the
-    // sidebar's rounded trailing edge instead of being overlapped by it.
-    //
-    // 248 is the floor for the sidebar's toolbar run when expanded: traffic lights
-    // (~78) plus All Tasks, Search and the sidebar toggle (~137) leaves no slack at
-    // 216, and Search gets evicted into the window's >> menu.
-    private var width: CGFloat { compact ? 232 : 248 }
+    // Compact floats the sidebar over a full-width detail. A minimum alone lets the
+    // panel grow across the button strip; the max keeps the rounded edge beside
+    // those buttons. 200 is the resting expanded width. A docked Tasks column
+    // takes its space from the note; the sidebar keeps this width.
+    static let compactWidth: CGFloat = 220
+    static let expandedWidth: CGFloat = 200
+
+    private var width: CGFloat {
+        compact ? Self.compactWidth : Self.expandedWidth
+    }
 
     func body(content: Content) -> some View {
-        // Both sizes go through the same two modifiers. Switching between two different
+        // Both sizes go through the same modifiers. Switching between two different
         // sets of them changed the view tree mid-resize, which made AppKit rebuild the
         // split view while the window was still growing.
         content
-            .frame(minWidth: width)
+            .frame(minWidth: width, idealWidth: width,
+                   maxWidth: compact ? width : nil, alignment: .leading)
             .navigationSplitViewColumnWidth(min: width, ideal: width,
                                             max: compact ? width : 420)
     }
@@ -1508,11 +2074,904 @@ private struct RemoveSidebarToggle: ViewModifier {
     }
 }
 
+/// Replaces Home until it is finished. Onboarding the first launch, then one
+/// page per app version.
+private struct HomeIntroPage: View {
+    enum Kind { case onboarding, release }
+
+    let kind: Kind
+    let version: String
+    let name: String
+    let onDone: () -> Void
+
+    private static let releases = URL(string: "https://github.com/salesforce-misc/thread/releases")!
+
+    private struct Row {
+        let symbol: String
+        let title: String
+        let detail: String
+        var heading: String? = nil
+        var actionTitle: String? = nil
+        var action: (() -> Void)? = nil
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(title)
+                                .font(.system(size: 28, weight: .bold))
+                            Text(intro)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(width: max(geo.size.width * 0.8, 280), alignment: .leading)
+
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                                if let heading = row.heading {
+                                    Text(heading)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 14)
+                                        .padding(.top, index == 0 ? 0 : 18)
+                                        .padding(.bottom, 4)
+                                } else if index > 0 {
+                                    Rectangle()
+                                        .fill(.primary.opacity(0.12))
+                                        .frame(height: 1)
+                                }
+                                rowView(row)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        if kind == .release {
+                            Button("All releases") {
+                                NSWorkspace.shared.open(Self.releases)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .padding(.leading, 32)
+                    .padding(.trailing, 20)
+                    .padding(.top, 16)
+                    .padding(.bottom, 12)
+                }
+                Button("Done", action: onDone)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .padding(.bottom, 20)
+                    .frame(maxWidth: .infinity)
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+        }
+        .clippedToDetailPanel()
+        .detailPanelBackground()
+        .navigationTitle("")
+    }
+
+    private var title: String {
+        switch kind {
+        case .onboarding: return "Hi \(name),"
+        case .release: return "What's new"
+        }
+    }
+
+    private var intro: String {
+        switch kind {
+        case .onboarding:
+            return "Thread is a desktop meeting notepad. It keeps the transcript and the note on this Mac. Speaker names come from Google Meet in Chrome, from Zoom in Chrome or the Zoom app, and from Teams in Chrome or the Teams app."
+        case .release:
+            return "Version \(version)."
+        }
+    }
+
+    private var rows: [Row] {
+        switch kind {
+        case .onboarding:
+            return [
+                Row(symbol: "globe",
+                    title: "Chrome",
+                    detail: "For speaker names and Meeting Detected. View → Developer → Allow JavaScript from Apple Events."),
+                Row(symbol: "mic",
+                    title: "Microphone",
+                    detail: "Your side of the conversation. System Settings → Privacy & Security → Microphone."),
+                Row(symbol: "text.bubble",
+                    title: "Speech Recognition",
+                    detail: "Turns the audio into words. Same Privacy & Security pane."),
+                Row(symbol: "display",
+                    title: "Screen Recording",
+                    detail: "Meeting audio from the call. Privacy & Security → Screen & System Audio Recording. A rebuilt Thread Dev needs this turned on again."),
+                Row(symbol: "rectangle.tophalf.filled",
+                    title: "The notch",
+                    detail: "Shows while Thread is running and the note window is not the one in front. Meeting Detected appears there."),
+                Row(symbol: "gearshape",
+                    title: "Settings",
+                    detail: "Theme, including light mode, and Bring Your Own Keys.",
+                    actionTitle: "Open Settings",
+                    action: openSettings),
+                Row(symbol: "note.text",
+                    title: "Apple Notes",
+                    detail: "Optional. A copy of each note can go to Apple Notes. The note in Thread stays the one you edit. Settings → Integration.")
+            ]
+        case .release:
+            return [
+                Row(symbol: "app.badge",
+                    title: "Badge",
+                    detail: "Meeting Starting, Meeting Detected, and Meeting ended use a badge at the top right of the main display. This is the default. The notch is still in Settings → Appearance → Notification.",
+                    heading: "1.0.22"),
+                Row(symbol: "bell",
+                    title: "The alert",
+                    detail: "One line: the meeting icon, the title, the action, and a close button. Join and Take notes open the consent card. I’ve notified everyone — Start begins the transcription. End & summarize stops the recording and writes the summary."),
+                Row(symbol: "square.and.pencil",
+                    title: "Take Notes",
+                    detail: "Each calendar row on Home has Take Notes next to Join. It opens that event’s note and the consent panel. It does not open the meeting link."),
+                Row(symbol: "text.bubble",
+                    title: "Transcript",
+                    detail: "Settings → Appearance. Finished lines only hides the line while it is still being written. New line on each pause gives the same person a new bubble when they pause. A different person still starts a new line."),
+                Row(symbol: "waveform",
+                    title: "Starting",
+                    detail: "The speech recognizers load while the consent card is up, so Start is less likely to stall the Mac."),
+                Row(symbol: "heart",
+                    title: "Thanks",
+                    detail: "Thanks to Reilly Hawkins for their feedback and suggestions for these items."),
+                Row(symbol: "building.2",
+                    title: "Room names",
+                    detail: "A room name can include numbers on Meet, Zoom, and Teams. Boston (19, C11) and Studio 5 stay. A name that is only digits does not.",
+                    heading: "Previous · 1.0.21"),
+                Row(symbol: "translate",
+                    title: "Languages",
+                    detail: "The button next to Transcribe is the translate icon. It still picks up to three extra languages for the note."),
+                Row(symbol: "video",
+                    title: "Meeting Detected",
+                    detail: "A new Meet, Teams, or Zoom room shows Meeting Detected even when another meeting is already on the calendar. The card stays up while Thread is the front window."),
+                Row(symbol: "checkmark.shield",
+                    title: "Join",
+                    detail: "Join on Meeting Starting opens the consent card. I’ve notified everyone — Start is what begins the transcription."),
+                Row(symbol: "waveform",
+                    title: "Speakers",
+                    detail: "When the microphone is only the other person’s audio from the speakers, that stretch is not saved as you. Meet, Teams, and Zoom."),
+                Row(symbol: "mic.slash",
+                    title: "Muted",
+                    detail: "While you are muted, other people playing through your speakers no longer show up as you. Meet, Teams, and Zoom.",
+                    heading: "Previous · 1.0.20"),
+                Row(symbol: "mic.slash",
+                    title: "Mute tracking",
+                    detail: "Leaving a Meet or Teams tab in Chrome keeps the last mute or unmute. Closing the tab, or leaving the call, is what ends it.",
+                    heading: "Previous · 1.0.19"),
+                Row(symbol: "video",
+                    title: "Teams in Chrome",
+                    detail: "Meeting End Detected no longer appears just because you switched tabs."),
+                Row(symbol: "bubble.left.and.bubble.right",
+                    title: "Slack",
+                    detail: "Go to Settings → Integration. Disconnect Slack, then connect it again. Thread can then refresh the login in the background when it expires.",
+                    heading: "Previous · 1.0.18"),
+                Row(symbol: "character.bubble",
+                    title: "Summary language",
+                    detail: "The summary follows Default Language in Settings → Context, including the headings."),
+                Row(symbol: "moon",
+                    title: "Dark note",
+                    detail: "The top of the note uses the same glass as the rest of the card. The line under the title is gone."),
+                Row(symbol: "sidebar.left",
+                    title: "Sidebar",
+                    detail: "The list is narrower, so the note has more room."),
+                Row(symbol: "globe",
+                    title: "More languages",
+                    detail: "Up to three more languages on a note, from the globe next to Transcribe. The live line shows Listening, then Translating, then the sentence. Audio playing through the Mac is kept once. Thanks to Martijn Veldkamp, github.com/salesforce-misc/thread/issues/2.",
+                    heading: "Previous · 1.0.16"),
+                Row(symbol: "character.bubble",
+                    title: "Default Language",
+                    detail: "Settings → Context, marked Beta. Meetings and dictation use it. System follows your Mac. Glossary and filler words stay off when this is not English."),
+                Row(symbol: "rectangle.tophalf.filled",
+                    title: "Notch",
+                    detail: "Not Now removes the notch. Meeting Starting uses the full card, so the event title is not cut off."),
+                Row(symbol: "calendar",
+                    title: "Calendar",
+                    detail: "Home shows Connect when Calendar is off. Settings → Integration → Calendar can Authenticate or Disconnect."),
+                Row(symbol: "text.alignleft",
+                    title: "The note",
+                    detail: "Text scrolling under Transcript / Notes fades out. The note sits closer to the left."),
+                Row(symbol: "mic.slash",
+                    title: "Mute",
+                    detail: "After Thread has seen the meeting, mute and unmute keep working while you are looking at the note.",
+                    heading: "Previous · 1.0.17"),
+                Row(symbol: "rectangle.tophalf.filled",
+                    title: "Meeting Detected",
+                    detail: "The card hides while the note is in front and comes back when you return to the meeting. Looking at the note no longer skips that Meet.")
+            ]
+        }
+    }
+
+    private func rowView(_ row: Row) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: row.symbol)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 22, height: 20)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(row.title)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(row.detail)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let actionTitle = row.actionTitle, let action = row.action {
+                    Button(actionTitle, action: action)
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.top, 2)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private func openSettings() {
+        NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+    }
+}
+
+/// Soft frost where Home scrolls under the window edge or the ask field.
+private struct HomeEdgeFade: View {
+    var edge: Edge
+
+    var body: some View {
+        VisualEffectView(material: .fullScreenUI, blendingMode: .withinWindow)
+            .mask {
+                LinearGradient(gradient: Gradient(stops: stops), startPoint: .top, endPoint: .bottom)
+            }
+            .allowsHitTesting(false)
+    }
+
+    private var stops: [Gradient.Stop] {
+        if edge == .top {
+            return [
+                .init(color: .black, location: 0),
+                .init(color: .black.opacity(0.55), location: 0.28),
+                .init(color: .black.opacity(0.18), location: 0.62),
+                .init(color: .clear, location: 1)
+            ]
+        }
+        return [
+            .init(color: .clear, location: 0),
+            .init(color: .black.opacity(0.12), location: 0.28),
+            .init(color: .black.opacity(0.4), location: 0.55),
+            .init(color: .black, location: 0.82),
+            .init(color: .black, location: 1)
+        ]
+    }
+}
+
+/// Turns a JSON series reply into paragraphs. Plain prose is left as it is.
+enum SeriesSummaryText {
+    /// One sentence from a meeting's Overview, skipping the heading itself.
+    static func sentence(from notes: String) -> String {
+        firstSentence(overviewBody(notes))
+    }
+
+    static func looksLikeJSON(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") { return true }
+        let lower = trimmed.lowercased()
+        return lower.contains("```json")
+            || lower.contains("\"series_purpose\"")
+            || lower.contains("\"open_questions\"")
+    }
+
+    static func prose(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let object = jsonObject(in: trimmed) {
+            let joined = paragraphs(from: object)
+            if !joined.isEmpty { return joined }
+        }
+        let stripped = stripFormatNoise(stripFences(trimmed))
+        if looksLikeJSON(stripped) { return "" }
+        return stripped
+    }
+
+    private static func paragraphs(from object: [String: Any]) -> String {
+        var parts: [String] = []
+        for key in ["series_purpose", "purpose", "summary", "decisions", "changes"] {
+            if let text = plain(object[key]), !text.isEmpty { parts.append(text) }
+        }
+        if let questions = plain(object["open_questions"]), !questions.isEmpty {
+            let lines = questions
+                .components(separatedBy: "\n")
+                .map { $0.hasPrefix("- ") ? $0 : "- \($0)" }
+            parts.append(lines.joined(separator: "\n"))
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    private static func plain(_ value: Any?) -> String? {
+        if let text = value as? String {
+            let clean = stripFormatNoise(text)
+            return clean.isEmpty ? nil : clean
+        }
+        if let list = value as? [String] {
+            let lines = list.compactMap { item -> String? in
+                let clean = stripFormatNoise(item)
+                return clean.isEmpty ? nil : clean
+            }
+            return lines.isEmpty ? nil : lines.joined(separator: "\n")
+        }
+        return nil
+    }
+
+    private static func jsonObject(in text: String) -> [String: Any]? {
+        for candidate in [text, stripFences(text)] {
+            if let object = decodeObject(candidate) { return object }
+            guard let start = candidate.firstIndex(of: "{"),
+                  let end = candidate.lastIndex(of: "}"),
+                  start < end,
+                  let object = decodeObject(String(candidate[start...end])) else { continue }
+            return object
+        }
+        return nil
+    }
+
+    private static func decodeObject(_ text: String) -> [String: Any]? {
+        guard let data = text.data(using: .utf8) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    private static func stripFences(_ text: String) -> String {
+        var lines = text.components(separatedBy: .newlines)
+        lines.removeAll { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            return trimmed.hasPrefix("```")
+        }
+        return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func overviewBody(_ notes: String) -> String {
+        var lines: [String] = []
+        var inOverview = false
+        var sawOverview = false
+        for raw in notes.components(separatedBy: .newlines) {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#") {
+                let title = trimmed.drop(while: { $0 == "#" || $0.isWhitespace }).lowercased()
+                if title == "overview" {
+                    inOverview = true
+                    sawOverview = true
+                    continue
+                }
+                if inOverview { break }
+                continue
+            }
+            if trimmed.isEmpty {
+                if inOverview && !lines.isEmpty { break }
+                continue
+            }
+            var text = trimmed
+            while text.hasPrefix("- ") || text.hasPrefix("* ") || text.hasPrefix("• ") {
+                text = String(text.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            }
+            guard !text.isEmpty else { continue }
+            if inOverview {
+                lines.append(text)
+            } else if !sawOverview {
+                lines.append(text)
+                break
+            }
+        }
+        return lines.joined(separator: " ")
+    }
+
+    private static func firstSentence(_ text: String) -> String {
+        var rest = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while !rest.isEmpty {
+            guard let idx = rest.firstIndex(where: { ".!?".contains($0) }) else {
+                return rest.count <= 200 ? rest : String(rest.prefix(200)).trimmingCharacters(in: .whitespaces) + "…"
+            }
+            let sentence = String(rest[...idx]).trimmingCharacters(in: .whitespaces)
+            let next = rest.index(after: idx)
+            if sentence.count >= 24 || next == rest.endIndex { return sentence }
+            let remainder = String(rest[next...]).trimmingCharacters(in: .whitespaces)
+            if remainder.isEmpty { return sentence }
+            rest = remainder
+        }
+        return ""
+    }
+
+    private static func stripFormatNoise(_ text: String) -> String {
+        text.components(separatedBy: .newlines)
+            .filter { line in
+                let lower = line.lowercased()
+                return !lower.contains("json format") && !lower.contains("respond using the following")
+            }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Debounces a model rewrite of a series note after the meetings under it change.
+@MainActor
+final class SeriesSummaryCoordinator {
+    static let shared = SeriesSummaryCoordinator()
+    private var tasks: [String: Task<Void, Never>] = [:]
+    private var hashes: [String: Int] = [:]
+
+    func schedule(_ request: SeriesSummaryRequest, engine: AskEngine, store: SessionStore) {
+        let key = request.url.path
+        tasks[key]?.cancel()
+        let members = request.members
+        let url = request.url
+        tasks[key] = Task {
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard !Task.isCancelled else { return }
+            let prompt = store.seriesModelPrompt(members: members)
+            let hash = prompt.hashValue
+            let existing = store.loadNotes(url).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !SeriesSummaryText.looksLikeJSON(existing), self.hashes[key] == hash { return }
+            guard let summary = await engine.summarizeSeries(prompt), !Task.isCancelled else { return }
+            let prose = SeriesSummaryText.prose(summary)
+            guard !prose.isEmpty, !SeriesSummaryText.looksLikeJSON(prose) else { return }
+            self.hashes[key] = hash
+            store.setSeriesSummary(prose, on: url)
+        }
+    }
+}
+
+/// Every note in a series, dragged together onto a folder.
+struct SeriesDrag: Codable, Transferable {
+    var paths: [String]
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: .json)
+    }
+}
+
+/// One event on Home. The title opens the people and the description.
+private struct HomeCalendarEventRow: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let event: CalendarEventItem
+    let expanded: Bool
+    let toggle: () -> Void
+    var onJoin: () -> Void = {}
+    var onTakeNotes: () -> Void = {}
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                Button(action: toggle) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(event.title)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(event.isNow ? "Now · \(event.schedule)" : event.schedule)
+                            .font(.system(size: 12))
+                            .foregroundStyle(event.isNow ? Color(nsColor: .systemBlue) : Color.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityLabel(expanded ? "Hide \(event.title)" : "Show \(event.title)")
+                if let join = event.join {
+                    HStack(spacing: 14) {
+                        Button(action: onTakeNotes) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "square.and.pencil")
+                                    .font(.system(size: 12, weight: .medium))
+                                Text("Take Notes")
+                                    .font(.system(size: 13, weight: .medium))
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help("Take Notes")
+                        Button(action: onJoin) {
+                            HStack(spacing: 5) {
+                                Image(join.icon)
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .scaledToFit()
+                                    .frame(width: 14, height: 14)
+                                Text("Join")
+                                    .font(.system(size: 13, weight: .medium))
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help("Join")
+                    }
+                    .foregroundStyle(colorScheme == .dark ? Color(white: 0.72) : Color(white: 0.28))
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            if expanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    if !event.participants.isEmpty {
+                        CalendarChipFlow(spacing: 6) {
+                            ForEach(event.participants, id: \.self) { name in
+                                Text(name)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Capsule().fill(Color.primary.opacity(0.08)))
+                            }
+                        }
+                    }
+                    if !event.notes.characters.isEmpty {
+                        Text(event.notes)
+                            .textSelection(.enabled)
+                            .tint(.accentColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 12)
+            }
+        }
+    }
+
+}
+
+/// Name pills that wrap, leaving the Join pill on the right.
+private struct CalendarChipFlow: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 400
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > width {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: width, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > bounds.minX, x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+/// One recent meeting on Home.
+private struct HomeMeeting: Identifiable, Equatable, Sendable {
+    let url: URL
+    let title: String
+    let when: Date
+    let line: String
+    var id: URL { url }
+}
+
+/// Pulls a meeting time and the first sentence of a note for the Home list.
+private enum HomeCopy {
+    static func firstSentence(in markdown: String) -> String {
+        for raw in markdown.components(separatedBy: .newlines) {
+            var line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("<!--") { continue }
+            if let range = line.range(of: #"^[-*]\s+"#, options: .regularExpression) {
+                line.removeSubrange(range)
+            }
+            line = line.replacingOccurrences(of: "*", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if let end = line.firstIndex(where: { ".!?".contains($0) }) {
+                return String(line[...end])
+            }
+            if line.count > 160 { return String(line.prefix(160)) + "…" }
+            return line
+        }
+        return ""
+    }
+
+    static func meetingDate(in text: String, title: String) -> Date? {
+        SessionStore.meetingDate(in: text, title: title)
+    }
+}
+
+// MARK: - Templates
+
+/// Templates, in the same page shape as Home. A row opens its editor here.
+private struct TemplatesLibrary: View {
+    @ObservedObject var templates: EnhanceTemplateStore
+    @Binding var selectedID: String
+    @Binding var editingID: UUID?
+    @FocusState private var nameFocused: Bool
+
+    private var ordered: [EnhanceTemplate] {
+        templates.templates.sorted { lhs, rhs in
+            displayName(lhs).localizedCaseInsensitiveCompare(displayName(rhs)) == .orderedAscending
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            GeometryReader { geo in
+                ScrollView {
+                    list()
+                        .padding(.horizontal, 24)
+                        .padding(.top, 16)
+                        .padding(.bottom, 24)
+                        .frame(width: geo.size.width, alignment: .leading)
+                }
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+            }
+            .navigationTitle("Templates")
+            .toolbar(removing: .title)
+            .navigationDestination(item: $editingID) { id in
+                editorPage(id)
+                    .navigationTitle("Templates")
+                    .toolbar(removing: .title)
+            }
+        }
+        .clippedToDetailPanel()
+        .detailPanelBackground()
+    }
+
+    /// The system back button returns here. The title is what that button says.
+    /// A pushed page does not keep the list's panel, so this one draws its own.
+    private func editorPage(_ id: UUID) -> some View {
+        ScrollView {
+            if let template = binding(for: id) {
+                editor(template)
+                    .padding(.leading, 32)
+                    .padding(.trailing, 20)
+                    .padding(.top, 16)
+                    .padding(.bottom, 12)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .clippedToDetailPanel()
+        .detailPanelBackground()
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    editingID = nil
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Back to Templates")
+                .help("Back to Templates")
+            }
+            .sharedBackgroundVisibility(.hidden)
+        }
+    }
+
+    private func binding(for id: UUID) -> Binding<EnhanceTemplate>? {
+        guard let index = templates.templates.firstIndex(where: { $0.id == id }) else { return nil }
+        return Binding(
+            get: { templates.templates[index] },
+            set: { templates.templates[index] = $0 }
+        )
+    }
+
+    private func list() -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Templates")
+                    .font(.system(size: 22, weight: .bold))
+                Text("Notes use the template marked Default, unless a note has chosen its own.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(ordered.enumerated()), id: \.element.id) { index, template in
+                    if index > 0 {
+                        Rectangle()
+                            .fill(.primary.opacity(0.12))
+                            .frame(height: 1)
+                    }
+                    templateRow(title: displayName(template),
+                                subtitle: template.instructions.isEmpty
+                                    ? "No custom instructions"
+                                    : template.instructions,
+                                inUse: isInUse(template)) {
+                        editingID = template.id
+                    }
+                }
+                Rectangle()
+                    .fill(.primary.opacity(0.12))
+                    .frame(height: 1)
+                Button(action: addTemplate) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("New Template")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("New Template")
+            }
+        }
+    }
+
+    private func templateRow(title: String,
+                             subtitle: String,
+                             inUse: Bool,
+                             action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    if inUse {
+                        Text("Default")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                Text(subtitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(inUse ? "\(title), default" : title)
+    }
+
+    private func isInUse(_ template: EnhanceTemplate) -> Bool {
+        if selectedID == template.id.uuidString { return true }
+        return selectedID.isEmpty && template.id == templates.overviewID
+    }
+
+    private func editor(_ template: Binding<EnhanceTemplate>) -> some View {
+        let id = template.wrappedValue.id
+        let isDefault = selectedID == id.uuidString
+            || (selectedID.isEmpty && id == templates.overviewID)
+        return VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 6) {
+                TextField("Untitled Template", text: template.name)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 28, weight: .bold))
+                    .focused($nameFocused)
+                Text(isDefault
+                     ? "Default for every note that has not chosen its own."
+                     : "Added to Thread's grounding and formatting rules.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            }
+
+            TextEditor(text: template.instructions)
+                .font(.system(size: 13))
+                .scrollContentBackground(.hidden)
+                .frame(minHeight: 220)
+                .accessibilityLabel("Template instructions")
+
+            HStack(spacing: 16) {
+                if !isDefault {
+                    Button("Use as default") { selectedID = id.uuidString }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                Button("Delete Template", role: .destructive) {
+                    delete(template.wrappedValue)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+            }
+        }
+        .onAppear {
+            if template.wrappedValue.name.isEmpty { nameFocused = true }
+        }
+    }
+
+    private func displayName(_ template: EnhanceTemplate) -> String {
+        let name = template.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? "Untitled Template" : name
+    }
+
+    private func addTemplate() {
+        let id = templates.add()
+        selectedID = id.uuidString
+        editingID = id
+    }
+
+    private func delete(_ template: EnhanceTemplate) {
+        if selectedID == template.id.uuidString { selectedID = "" }
+        editingID = nil
+        DispatchQueue.main.async { templates.remove(template) }
+    }
+}
+
 // MARK: - Sidebar
 
 enum SidebarItem: Hashable {
+    case home
+    case tasks
+    case templates
     case liveCurrent
     case session(URL)
+}
+
+/// Which row is open. Views that draw the page observe this. The window does
+/// not, so a click between notes does not rebuild the sidebar or the toolbar.
+@MainActor
+final class NoteNavigation: ObservableObject {
+    @Published var item: SidebarItem? = .home
+
+    enum Kind: Equatable {
+        case home, tasks, templates, live, session
+    }
+
+    static func kind(of item: SidebarItem?) -> Kind {
+        switch item ?? .home {
+        case .home: return .home
+        case .tasks: return .tasks
+        case .templates: return .templates
+        case .liveCurrent: return .live
+        case .session: return .session
+        }
+    }
+}
+
+/// Draws the page for the open row. Observing the row here, and not on the
+/// window, is what keeps a click from rebuilding everything around the page.
+private struct NoteDetailHost<Content: View>: View {
+    @ObservedObject var nav: NoteNavigation
+    @ViewBuilder var content: (SidebarItem?) -> Content
+
+    var body: some View {
+        content(nav.item)
+    }
+}
+
+/// Forwards row changes without making the window observe them.
+private struct NoteSelectionRelay: View {
+    @ObservedObject var nav: NoteNavigation
+    let onChange: (SidebarItem?, SidebarItem?) -> Void
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: nav.item) { old, new in
+                onChange(old, new)
+            }
+    }
 }
 
 /// The central Tasks surface filter: all tasks, or only open (incomplete) ones.
@@ -1521,111 +2980,38 @@ enum TaskFilter: String {
     case open
 }
 
-/// The library actions, top to bottom: New Note, Add Folder, Setup. They act on the
-/// library rather than on the open note, so they belong with the list rather than in
-/// the toolbar's cramped run beside the traffic lights — and they sit in the notch
-/// bitten out of the panel's bottom-left corner, drawn by the column outside the
-/// mask that cuts it.
-private struct SidebarActions: View {
-    @ObservedObject var store: SessionStore
-    var onNewNote: () -> Void
-    var onOpenSetup: () -> Void
-
-    @Environment(\.colorScheme) private var scheme
-
-    /// Room the list leaves for these, gaps included. Three 28pt glyphs in a row, plus
-    /// clearance from the window's bottom edge.
-    static let footprint = CGSize(width: 98, height: 44)
-
-    var body: some View {
-        HStack(spacing: 2) {
-            // Shown in compact too: New Note belongs with the library actions in
-            // every window size, and the compact window's own copy over the detail
-            // only made it look absent from the place it lives.
-            button(systemName: "gearshape",
-                   help: "Setup",
-                   action: onOpenSetup)
-            button(systemName: "folder.badge.plus",
-                   help: "Add Folder",
-                   action: store.addFolder)
-            button(systemName: "square.and.pencil",
-                   disabled: store.needsFolder,
-                   help: store.needsFolder
-                       ? "Add a folder before creating notes"
-                       : "New Note",
-                   action: onNewNote)
-        }
-        // Bare, like the toolbar's glyphs at the top of the window. Nothing is drawn
-        // behind a window's bottom edge the way macOS blurs behind its title bar, so any
-        // surface here has to be painted by us — and every one tried read as a slab on
-        // the panel. The row is short enough that the reserved space below the list keeps
-        // the glyphs clear of it at rest.
-        .padding(.leading, 10)
-        .padding(.bottom, 8)
-    }
-
-    private func button(systemName: String,
-                        disabled: Bool = false,
-                        help: String,
-                        pulsing: Bool = false,
-                        action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: systemName)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(glyph)
-                .symbolEffect(.pulse, options: .repeating, isActive: pulsing)
-                .frame(width: 28, height: 28)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-        .help(help)
-    }
-
-    /// Full white rather than secondary, which read as grey against the panel. Light mode
-    /// takes dark grey for the same reason the compact glyphs do: white disappears into a
-    /// pale panel.
-    private var glyph: Color {
-        scheme == .dark ? .white : Color(white: 0.25)
-    }
-}
-
 private struct Sidebar: View {
     @ObservedObject var store: SessionStore
     @ObservedObject var search: SearchController
     @ObservedObject var notesSync: NotesSyncController
-    @Binding var selection: SidebarItem?
-    let showActions: Bool
-    /// In compact mode the toolbar (and its search glass) is hidden, so the
-    /// pill is shown inline at the sidebar's top-right instead.
-    let showInlineSearch: Bool
+    @ObservedObject var nav: NoteNavigation
     let notesSyncEnabled: Bool
     let notesSyncAccount: String
     let isRecording: Bool
-    /// Opens/closes search; opening also reveals the sidebar.
-    var onToggleSearch: () -> Void = {}
-    /// Opens the Setup surface (Glossary, prompts, and related preferences).
-    var onOpenSetup: () -> Void = {}
-    /// Opens the central All Tasks surface. Like search, it acts on the whole
-    /// library rather than the open note, so it lives above the list.
-    var onOpenTasks: () -> Void = {}
-    /// Starts a new note. It lives with the library actions rather than the
-    /// detail toolbar because it creates a list item instead of acting on the
-    /// note that's open.
-    var onNewNote: () -> Void = {}
+    /// A new recording, not one appending into a note already in the list.
+    let isNewRecording: Bool
+    /// The file being written, once it exists. Nil until the first words are saved.
+    let recordingURL: URL?
+    let recordingTitle: String
     var onNoteMoved: (URL, URL) -> Void = { _, _ in }
     var onNoteDeleted: (URL) -> Void = { _ in }
+    var onNewNote: () -> Void = {}
+    var onOpenSeries: (URL) -> Void = { _ in }
 
     @State private var editingURL: URL?
     @State private var editText = ""
     @FocusState private var editingFocused: Bool
+    @FocusState private var searchFocused: Bool
+    @Environment(\.colorScheme) private var colorScheme
 
     /// Persisted set of collapsed folder paths (survives launches).
     @AppStorage("thread.collapsedFolders") private var collapsedStore = ""
-    /// Observed for the same reason the detail toolbar observes it: Clear glass wants
-    /// these glyphs bare.
-    @AppStorage(AppAppearance.liquidGlassKey) private var liquidGlass = false
-
+    /// Sub-folders start closed. A path here is one the user opened.
+    @AppStorage("thread.expandedSubfolders") private var expandedStore = ""
+    @AppStorage("thread.collapsedSeries") private var collapsedSeriesStore = ""
+    @State private var editingFolderURL: URL?
+    @State private var folderEditText = ""
+    @State private var dropTarget: URL?
     private var collapsedFolders: Set<String> {
         Set(collapsedStore.split(separator: "\n").map(String.init))
     }
@@ -1633,168 +3019,309 @@ private struct Sidebar: View {
         collapsedFolders.contains(group.folderURL.path)
     }
     private func setCollapsed(_ group: SessionGroup, _ collapsed: Bool) {
+        setCollapsedKey(group.folderURL.path, collapsed)
+    }
+
+    private static let myNotesKey = "my-notes"
+    private var myNotesCollapsed: Bool { collapsedFolders.contains(Self.myNotesKey) }
+    private func setMyNotesCollapsed(_ collapsed: Bool) {
+        setCollapsedKey(Self.myNotesKey, collapsed)
+    }
+    private func setCollapsedKey(_ key: String, _ collapsed: Bool) {
         var set = collapsedFolders
-        let key = group.folderURL.path
         if collapsed { set.insert(key) } else { set.remove(key) }
         collapsedStore = set.sorted().joined(separator: "\n")
     }
-    /// Expanded/collapsed binding for a folder's DisclosureGroup, backed by the
-    /// persisted collapse set.
-    private func expandedBinding(_ group: SessionGroup) -> Binding<Bool> {
-        Binding(get: { !isCollapsed(group) },
-                set: { expanded in setCollapsed(group, !expanded) })
-    }
-
     var body: some View {
-        content
-            // Rows dissolve into the sidebar's foot rather than running through the
-            // library actions. A mask on the list, so only its rows fade — the panel's
-            // own material is untouched, which is what every surface tried behind those
-            // glyphs failed at.
-            .mask {
-                VStack(spacing: 0) {
-                    Color.black
-                    // Spread over a longer run, and clear only just above the window's
-                    // edge: reaching clear well before the glyphs made rows vanish
-                    // partway down the panel, which read as the list being cut short.
-                    LinearGradient(
-                        stops: [
-                            .init(color: .black, location: 0),
-                            .init(color: .clear, location: 0.9),
-                            .init(color: .clear, location: 1)
-                        ],
-                        startPoint: .top, endPoint: .bottom
-                    )
-                    .frame(height: SidebarActions.footprint.height + 28)
-                }
-                .ignoresSafeArea()
-            }
-            // Float a full-width search bar just under the toolbar (both compact
-            // and expanded) so it never pushes the list down or overflows.
-            .overlay(alignment: .top) {
-                if search.isActive {
-                    SearchPill(controller: search, fillWidth: true)
-                        .padding(.horizontal, 12)
-                        .padding(.top, 8)
-                }
-            }
-            // Room for the library actions, which are drawn by the column itself:
-            // the panel's notch is cut with a mask, and anything inside the mask
-            // would be cut away with it.
-            .safeAreaInset(edge: .bottom) {
-                Color.clear.frame(height: SidebarActions.footprint.height)
-            }
-            .toolbar {
-            // A flexible spacer forces the buttons to the trailing (top-right) edge;
-            // without it a single item left-aligns next to the traffic lights.
-            ToolbarSpacer(.flexible, placement: .primaryAction)
-            // All Tasks and Search, left to right, with the sidebar toggle after
-            // them. New Note, Add Folder and Setup are stacked at the sidebar's
-            // bottom-left instead: this run has to share its width with the traffic
-            // lights, and anything more gets pushed into the window's >> menu.
-            // Compact has its own All Tasks button over the detail area.
-            //
-            // The pills are hidden under Clear glass like the detail side's. Over the
-            // sidebar's own panel the shared background never showed, but collapse the
-            // sidebar and this run slides over the note, where it read as a black slab
-            // around the glyphs.
-            //
-            // These stay as separate items, and the toggle stays the system's. Both a
-            // grouped `ToolbarItemGroup` and our own toggle in place of the system one
-            // cost the run its layout: AppKit evicted the toggle into the window's >>
-            // menu and squeezed the sidebar column to ~160pt.
-            if showActions {
-                ToolbarItem(placement: .primaryAction) {
-                    Button(action: onOpenTasks) {
-                        Image(systemName: "checklist")
-                    }
-                    .help("All Tasks")
-                }
-                .sharedBackgroundVisibility(liquidGlass ? .hidden : .automatic)
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button(action: onToggleSearch) {
-                    Image(systemName: "magnifyingglass")
-                }
-                .help("Search notes")
-            }
-            .sharedBackgroundVisibility(liquidGlass ? .hidden : .automatic)
-        }
-    }
-
-
-    /// When search is running, the sidebar becomes a flat ranked result list;
-    /// otherwise it's the normal folder tree (or the empty state).
-    @ViewBuilder private var content: some View {
-        if store.groups.isEmpty && !isSearching {
-            emptyState
-        } else {
+        VStack(spacing: 0) {
+            searchField
             list
+                .mask {
+                    VStack(spacing: 0) {
+                        Color.black
+                        LinearGradient(colors: [.black, .clear],
+                                       startPoint: .top, endPoint: .bottom)
+                            .frame(height: 72)
+                    }
+                }
+        }
+        .overlay(alignment: .bottom) {
+            Button(action: onNewNote) {
+                HStack(spacing: 6) {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 12, weight: .medium))
+                    Text("New Note")
+                        .font(.system(size: 13, weight: .medium))
+                }
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(newNoteFill, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("New Note")
+            .padding(.horizontal, 10)
+            .padding(.bottom, 10)
         }
     }
 
-    /// Search is filtering the sidebar (open with a non-empty query).
-    private var isSearching: Bool { search.isActive && !search.query.isEmpty }
+    /// Solid pill. The list fades out behind it instead of a bar.
+    private var newNoteFill: Color {
+        colorScheme == .dark ? Color(white: 0.30) : Color(white: 0.90)
+    }
 
-    /// A single `List` for both the folder tree and search results. Swapping
-    /// between two separate `List`s stole first-responder from the search field
-    /// after the first keystroke, so we keep one list and change its rows.
-    private var list: some View {
-        List(selection: $selection) {
-            if isSearching {
-                if search.results.isEmpty {
-                    Text("No results")
-                        .font(.callout)
+    /// Search stays open at the top of the sidebar. ⌘F focuses it.
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
+            TextField("Search", text: $search.query)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .focused($searchFocused)
+            if !search.query.isEmpty {
+                Button {
+                    search.query = ""
+                    searchFocused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
-                        .listRowSeparator(.hidden)
-                } else {
-                    ForEach(search.results) { result in
-                        SearchResultRow(result: result)
-                            .tag(SidebarItem.session(result.url))
-                    }
                 }
-            } else {
-                ForEach(store.groups) { group in
-                    DisclosureGroup(isExpanded: expandedBinding(group)) {
-                        ForEach(group.files) { file in
-                            row(file)
-                                .tag(SidebarItem.session(file.url))
-                        }
-                    } label: {
-                        folderLabel(group)
-                    }
-                }
-                .onMove { from, to in store.moveFolders(from: from, to: to) }
+                .buttonStyle(.plain)
             }
         }
-        // Make room for the floating search bar so it never overlaps rows.
-        .safeAreaInset(edge: .top) {
-            if search.isActive { Color.clear.frame(height: 48) }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, 10)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
+        .onChange(of: search.focusToken) { _, _ in searchFocused = true }
+    }
+
+    /// Search is filtering the notes under the section header.
+    private var isSearching: Bool { !search.query.isEmpty }
+
+    /// Home, Tasks, Glossary, and Templates stay put. My Notes is the default
+    /// place, and folders the user added sit below it.
+    private var list: some View {
+        List(selection: $nav.item) {
+            sidebarLink("Home", systemImage: "house", item: .home)
+            sidebarLink("Tasks", systemImage: "checklist", item: .tasks)
+            sidebarLink("Templates", systemImage: "list.bullet.rectangle", item: .templates)
+            notesRows
         }
+        .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
     }
 
-    /// A folder header row: clicking the disclosure triangle collapses/expands
-    /// its sessions; the row is also the native drag handle for reordering.
-    @ViewBuilder private func folderLabel(_ group: SessionGroup) -> some View {
+    /// Plain image plus title. `Label` draws its symbol in the sidebar icon
+    /// well, which disappears against this column and clips the selected row.
+    private func sidebarLink(_ title: String, systemImage: String, item: SidebarItem) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: systemImage)
+                .imageScale(.small)
+                .frame(width: 16)
+            Text(title)
+        }
+        .tag(item)
+        .listRowSeparator(.hidden)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(title)
+    }
+
+    @ViewBuilder private var notesRows: some View {
+        if isSearching {
+            if search.results.isEmpty {
+                Text("No results")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .listRowSeparator(.hidden)
+            } else {
+                ForEach(search.results) { result in
+                    SearchResultRow(result: result)
+                        .tag(SidebarItem.session(result.url))
+                }
+            }
+        } else if store.groups.isEmpty {
+            emptyState
+        } else {
+            myNotesLabel
+            if !myNotesCollapsed, let loose = store.groups.first(where: { store.isInbox($0.folderURL) }) {
+                if isRecording && isNewRecording {
+                    liveRecordingRow
+                        .padding(.leading, indent(0))
+                }
+                nodeContents(loose.node, depth: 0)
+            }
+            ForEach(store.groups.filter { !store.isInbox($0.folderURL) }) { group in
+                folderHeader(group.node, depth: 0, libraryRoot: true)
+                if !isCollapsed(group) {
+                    nodeContents(group.node, depth: 0)
+                }
+            }
+            .onMove { from, to in store.moveFolders(from: from, to: to) }
+        }
+    }
+
+    /// The default place. A left click opens and closes its notes. Add Folder
+    /// stays its own button.
+    private var myNotesLabel: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "note.text")
+                    .foregroundStyle(.secondary)
+                    .imageScale(.small)
+                Text("My Notes")
+                Spacer(minLength: 8)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    setMyNotesCollapsed(!myNotesCollapsed)
+                }
+            }
+            Button(action: { _ = store.addFolder() }) {
+                Image(systemName: "folder.badge.plus")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Add Folder")
+        }
+        .padding(.top, 16)
+        .padding(.trailing, 6)
+        .listRowSeparator(.hidden)
+        .contextMenu {
+            if let inbox = store.inboxURL {
+                Button("New Folder") { createFolder(in: inbox) }
+                Button("Reveal in Finder") { store.reveal(inbox) }
+            }
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard let inbox = store.inboxURL else { return false }
+            return drop(urls, into: inbox)
+        }
+        .dropDestination(for: SeriesDrag.self) { items, _ in
+            guard let inbox = store.inboxURL else { return false }
+            return drop(items.flatMap { $0.paths.map { URL(fileURLWithPath: $0) } }, into: inbox)
+        } isTargeted: { targeted in
+            guard let inbox = store.inboxURL else { return }
+            dropTarget = targeted ? inbox : (dropTarget == inbox ? nil : dropTarget)
+        }
+        .background(dropTarget == store.inboxURL ? Color.accentColor.opacity(0.15) : Color.clear)
+    }
+
+    /// Notes and sub-folders directly inside `node`. `depth` is how many
+    /// directories sit between this content and its library folder.
+    @ViewBuilder private func nodeContents(_ node: LibraryNode, depth: Int) -> some View {
+        ForEach(sidebarRows(node.files, in: node.url)) { item in
+            switch item.kind {
+            case .file(let file):
+                if !(isNewRecording && file.url == recordingURL) {
+                    row(file)
+                        .tag(SidebarItem.session(file.url))
+                        .padding(.leading, indent(depth))
+                }
+            case .series(let title, let files):
+                seriesHeader(title, files: files, depth: depth, folder: node.url)
+                if !isSeriesCollapsed(title, in: node.url) {
+                    ForEach(files) { file in
+                        row(file, title: seriesDate(file))
+                            .tag(SidebarItem.session(file.url))
+                            .padding(.leading, indent(depth + 1))
+                    }
+                }
+            }
+        }
+        ForEach(node.folders) { child in
+            folderHeader(child, depth: depth, libraryRoot: false)
+            if isSubfolderOpen(child.url) {
+                AnyView(nodeContents(child, depth: depth + 1))
+            }
+        }
+    }
+
+    /// A library folder lines up with the My Notes icon. Each folder inside it steps in.
+    private func indent(_ depth: Int) -> CGFloat { CGFloat(depth) * 16 }
+
+    private var expandedSubfolders: Set<String> {
+        Set(expandedStore.split(separator: "\n").map(String.init))
+    }
+
+    private func isSubfolderOpen(_ url: URL) -> Bool {
+        expandedSubfolders.contains(url.path)
+    }
+
+    private func setSubfolderOpen(_ url: URL, _ open: Bool) {
+        var set = expandedSubfolders
+        if open { set.insert(url.path) } else { set.remove(url.path) }
+        expandedStore = set.sorted().joined(separator: "\n")
+    }
+
+    /// A folder header. Library folders collapse with the existing set and can
+    /// be taken off the sidebar. A sub-folder starts closed, and deleting it
+    /// removes the directory.
+    @ViewBuilder private func folderHeader(_ node: LibraryNode, depth: Int, libraryRoot: Bool) -> some View {
+        let open = libraryRoot
+            ? !collapsedFolders.contains(node.url.path)
+            : isSubfolderOpen(node.url)
         HStack(spacing: 6) {
             Image(systemName: "folder")
                 .foregroundStyle(.secondary)
                 .imageScale(.small)
-            Text(group.name)
+            if isEditing(node.url) {
+                TextField("Folder", text: $folderEditText)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($editingFocused)
+                    .onSubmit { commitFolderEdit(node.url) }
+                    .onExitCommand { editingFolderURL = nil }
+            } else {
+                Text(node.name)
+                    .lineLimit(1)
+            }
             Spacer(minLength: 8)
-            Text("\(group.files.count)")
+            Text("\(node.noteCount)")
                 .foregroundStyle(.tertiary)
                 .monospacedDigit()
         }
+        .padding(.leading, libraryRoot ? 0 : indent(depth))
         .padding(.trailing, 6)
         .contentShape(Rectangle())
-        .contextMenu {
-            Button("Reveal in Finder") { store.reveal(group.folderURL) }
-            Button("Remove from Sidebar", role: .destructive) {
-                store.removeFolder(group.folderURL)
+        .onTapGesture {
+            guard !isEditing(node.url) else { return }
+            withAnimation(.easeInOut(duration: 0.15)) {
+                if libraryRoot {
+                    setCollapsedKey(node.url.path, open)
+                } else {
+                    setSubfolderOpen(node.url, !open)
+                }
             }
         }
+        .contextMenu {
+            Button("New Folder") { createFolder(in: node.url) }
+            Button("Rename") { beginFolderEdit(node.url) }
+            Button("Reveal in Finder") { store.reveal(node.url) }
+            Button("Remove from Sidebar", role: .destructive) {
+                if libraryRoot {
+                    store.removeFolder(node.url)
+                } else {
+                    store.unlistFolder(node.url)
+                }
+            }
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            drop(urls, into: node.url)
+        }
+        .dropDestination(for: SeriesDrag.self) { items, _ in
+            drop(items.flatMap { $0.paths.map { URL(fileURLWithPath: $0) } }, into: node.url)
+        } isTargeted: { targeted in
+            dropTarget = targeted ? node.url : (dropTarget == node.url ? nil : dropTarget)
+        }
+        .background(dropTarget == node.url ? Color.accentColor.opacity(0.15) : Color.clear)
+        .listRowSeparator(.hidden)
     }
 
     private var emptyState: some View {
@@ -1808,14 +3335,140 @@ private struct Sidebar: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Button("Add Folder", action: store.addFolder)
+            Button("Add Folder") { _ = store.addFolder() }
                 .controlSize(.small)
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    @ViewBuilder private func row(_ file: SessionFile) -> some View {
+    /// The note being transcribed, pinned at the top of Notes until it is a normal row.
+    private var liveRecordingRow: some View {
+        HStack(spacing: 6) {
+            recordingMark
+            Text(recordingTitle)
+                .lineLimit(1)
+        }
+        .tag(SidebarItem.liveCurrent)
+        .listRowSeparator(.hidden)
+    }
+
+    /// Blue waveform with the sweep in light mode. The toolbar keeps the red one.
+    private var recordingMark: some View {
+        Image(systemName: "waveform")
+            .font(.system(size: 12, weight: .medium))
+            .symbolEffect(.variableColor.iterative, options: .repeating)
+            .foregroundStyle(colorScheme == .dark ? Color.white : Color.accentColor)
+            .frame(width: 16)
+    }
+
+    private struct SidebarRow: Identifiable {
+        enum Kind {
+            case file(SessionFile)
+            case series(String, [SessionFile])
+        }
+        let id: String
+        let kind: Kind
+    }
+
+    /// Calendar notes that share a meeting name become one series once there are two.
+    private func sidebarRows(_ files: [SessionFile], in folder: URL) -> [SidebarRow] {
+        var grouped: [String: [SessionFile]] = [:]
+        var order: [String] = []
+        for file in files {
+            if file.isSeriesDocument { continue }
+            guard let name = file.seriesTitle else {
+                order.append(file.url.path)
+                continue
+            }
+            if grouped[name] == nil { order.append("series:\(name)") }
+            grouped[name, default: []].append(file)
+        }
+        return order.compactMap { token in
+            if token.hasPrefix("series:") {
+                let name = String(token.dropFirst("series:".count))
+                let members = (grouped[name] ?? []).sorted { $0.meetingDate > $1.meetingDate }
+                if members.count >= 2 {
+                    return SidebarRow(id: "\(folder.path)|\(name)", kind: .series(name, members))
+                }
+                if let only = members.first {
+                    return SidebarRow(id: only.url.path, kind: .file(only))
+                }
+                return nil
+            }
+            guard let file = files.first(where: { $0.url.path == token }) else { return nil }
+            return SidebarRow(id: file.url.path, kind: .file(file))
+        }
+    }
+
+    private func seriesDate(_ file: SessionFile) -> String {
+        file.meetingDate.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    private func seriesKey(_ title: String, in folder: URL) -> String {
+        "\(folder.path)|\(title)"
+    }
+
+    private var collapsedSeries: Set<String> {
+        Set(collapsedSeriesStore.split(separator: "\n").map(String.init))
+    }
+
+    private func isSeriesCollapsed(_ title: String, in folder: URL) -> Bool {
+        collapsedSeries.contains(seriesKey(title, in: folder))
+    }
+
+    private func toggleSeries(_ title: String, in folder: URL) {
+        var set = collapsedSeries
+        let key = seriesKey(title, in: folder)
+        if set.contains(key) { set.remove(key) } else { set.insert(key) }
+        collapsedSeriesStore = set.sorted().joined(separator: "\n")
+    }
+
+    private func seriesHeader(_ title: String, files: [SessionFile], depth: Int, folder: URL) -> some View {
+        let seriesURL = store.seriesFileURL(title: title, in: folder)
+        var paths = files.map(\.url.path)
+        if FileManager.default.fileExists(atPath: seriesURL.path) {
+            paths.append(seriesURL.path)
+        }
+        return HStack(spacing: 6) {
+            Image(systemName: "doc.on.doc")
+                .foregroundStyle(.secondary)
+                .imageScale(.small)
+                .frame(width: 16)
+            Text(title)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            Text("\(files.count)")
+                .foregroundStyle(.tertiary)
+                .monospacedDigit()
+        }
+        .padding(.leading, indent(depth))
+        .padding(.trailing, 6)
+        .contentShape(Rectangle())
+        .onTapGesture { openSeries(title: title, files: files, folder: folder) }
+        .draggable(SeriesDrag(paths: paths))
+        .contextMenu {
+            Menu("Move to") {
+                ForEach(moveDestinations.filter { !store.sameFolder($0.url, folder) }, id: \.url) { dest in
+                    Button(dest.title) {
+                        for path in paths {
+                            _ = moveURL(URL(fileURLWithPath: path), to: dest.url)
+                        }
+                    }
+                }
+            }
+        }
+        .tag(SidebarItem.session(seriesURL))
+        .listRowSeparator(.hidden)
+        .accessibilityLabel("\(title), \(files.count) notes")
+    }
+
+    private func openSeries(title: String, files: [SessionFile], folder: URL) {
+        guard let url = store.upsertSeriesNote(title: title, in: folder, members: files.map(\.url)) else { return }
+        onOpenSeries(url)
+    }
+
+    @ViewBuilder private func row(_ file: SessionFile, title: String? = nil) -> some View {
         if editingURL == file.url {
             TextField("Title", text: $editText)
                 .textFieldStyle(.roundedBorder)
@@ -1823,15 +3476,22 @@ private struct Sidebar: View {
                 .onSubmit { commitEdit(file) }
                 .onExitCommand { editingURL = nil }
         } else {
-            Text(file.title)
-                .lineLimit(1)
+            HStack(spacing: 6) {
+                if isRecording, file.url == recordingURL {
+                    recordingMark
+                }
+                Text(title ?? file.title)
+                    .lineLimit(1)
+            }
+            .draggable(file.url)
                 .contextMenu {
                 Button("Rename") { beginEdit(file) }
-                let others = store.folders.filter { $0 != file.url.deletingLastPathComponent() }
-                if !others.isEmpty {
+                let parent = file.url.deletingLastPathComponent()
+                let destinations = moveDestinations.filter { !store.sameFolder($0.url, parent) }
+                if !destinations.isEmpty {
                     Menu("Move to") {
-                        ForEach(others, id: \.self) { folder in
-                            Button(folder.lastPathComponent) { move(file, to: folder) }
+                        ForEach(destinations, id: \.url) { dest in
+                            Button(dest.title) { move(file, to: dest.url) }
                         }
                     }
                 }
@@ -1863,22 +3523,113 @@ private struct Sidebar: View {
     private func commitEdit(_ file: SessionFile) {
         if let newURL = store.rename(file, to: editText) {
             onNoteMoved(file.url, newURL)
-            if selection == .session(file.url) { selection = .session(newURL) }
+            if nav.item == .session(file.url) { nav.item = .session(newURL) }
         }
         editingURL = nil
     }
 
     private func delete(_ file: SessionFile) {
-        if selection == .session(file.url) { selection = .liveCurrent }
+        if nav.item == .session(file.url) { nav.item = .home }
         onNoteDeleted(file.url)
         store.delete(file)
     }
 
     private func move(_ file: SessionFile, to folder: URL) {
-        if let dest = store.move(file.url, to: folder) {
-            onNoteMoved(file.url, dest)
-            if selection == .session(file.url) { selection = .session(dest) }
+        moveURL(file.url, to: folder)
+    }
+
+    @discardableResult
+    private func drop(_ urls: [URL], into folder: URL) -> Bool {
+        var moved = false
+        for url in urls where url.pathExtension.lowercased() == "md" {
+            if moveURL(url, to: folder) { moved = true }
         }
+        return moved
+    }
+
+    @discardableResult
+    private func moveURL(_ url: URL, to folder: URL) -> Bool {
+        guard let dest = store.move(url, to: folder) else { return false }
+        onNoteMoved(url, dest)
+        if nav.item == .session(url) { nav.item = .session(dest) }
+        return true
+    }
+
+    private var moveDestinations: [(url: URL, title: String)] {
+        var result: [(url: URL, title: String)] = []
+        func walk(_ node: LibraryNode, title: String) {
+            result.append((node.url, title))
+            for child in node.folders {
+                walk(child, title: "\(title) / \(child.name)")
+            }
+        }
+        for group in store.groups {
+            if store.isInbox(group.folderURL) {
+                walk(group.node, title: "My Notes")
+            } else {
+                walk(group.node, title: group.name)
+            }
+        }
+        return result
+    }
+
+    private func isEditing(_ url: URL) -> Bool {
+        guard let editingFolderURL else { return false }
+        return store.sameFolder(editingFolderURL, url)
+    }
+
+    private func createFolder(in parent: URL) {
+        guard let created = store.createFolder(in: parent) else { return }
+        reveal(parent)
+        folderEditText = created.lastPathComponent
+        editingFolderURL = created
+        DispatchQueue.main.async { editingFocused = true }
+    }
+
+    /// Opens every folder from `url` up to its library root so a new folder
+    /// is on screen.
+    private func reveal(_ url: URL) {
+        if store.isInbox(url) {
+            setMyNotesCollapsed(false)
+            return
+        }
+        if store.folders.contains(where: { store.sameFolder($0, url) }) {
+            setCollapsedKey(url.path, false)
+            return
+        }
+        setSubfolderOpen(url, true)
+        let parent = url.deletingLastPathComponent()
+        if parent.path != url.path { reveal(parent) }
+    }
+
+    private func beginFolderEdit(_ url: URL) {
+        folderEditText = url.lastPathComponent
+        editingFolderURL = url
+        DispatchQueue.main.async { editingFocused = true }
+    }
+
+    private func commitFolderEdit(_ url: URL) {
+        if let newURL = store.renameFolder(url, to: folderEditText) {
+            retargetPaths(from: url, to: newURL)
+            editingFolderURL = newURL
+        }
+        editingFolderURL = nil
+    }
+
+    private func retargetPaths(from old: URL, to new: URL) {
+        func rewrite(_ raw: String) -> String {
+            raw.split(separator: "\n").map { line -> String in
+                let path = String(line)
+                if path == old.path { return new.path }
+                let prefix = old.path + "/"
+                if path.hasPrefix(prefix) {
+                    return new.path + path.dropFirst(old.path.count)
+                }
+                return path
+            }.joined(separator: "\n")
+        }
+        collapsedStore = rewrite(collapsedStore)
+        expandedStore = rewrite(expandedStore)
     }
 }
 
@@ -1889,6 +3640,9 @@ private struct SessionDetailView: View {
     @ObservedObject var engine: AskEngine
     var pane: SessionPane = .transcript
     var showStartOverlay: Bool = false
+    var extraLanguages: [String] = []
+    var languageChoices: [NoteLanguages.Choice] = []
+    var onExtraLanguages: ([String]) -> Void = { _ in }
     var onStart: () -> Void = {}
     /// When non-nil (compact idle), a search glass sits above Start; tapping it
     /// opens the pill inside the sidebar.
@@ -1908,6 +3662,8 @@ private struct SessionDetailView: View {
     var askURL: URL? = nil
     var showsAsk: Bool = false
     var askFocusRequest: Int = 0
+    /// Recording consent is up. The page blurs the same way an open chat thread does.
+    var consenting: Bool = false
     @Environment(\.colorScheme) private var scheme
     @State private var askThreadOpen = false
     /// Depth of the title band this view's safe area steps over. Both the clip that
@@ -1922,7 +3678,7 @@ private struct SessionDetailView: View {
                                onEnhanceBlock: engine.isAvailable ? enhanceBlock : nil,
                                bottomInset: showsAsk ? NoteAskBar.clearance : 0)
             } else {
-                TranscriptView(capture: capture,
+                TranscriptView(lines: capture.lines,
                                bottomInset: showsAsk ? NoteAskBar.clearance : 0)
             }
         }
@@ -1948,11 +3704,12 @@ private struct SessionDetailView: View {
         // recognized token, and rendering them twice for a 20pt strip isn't worth it.
         .overlay(alignment: .top) { topBlur }
         .background(alignment: .top) { titleBandProbe }
-        // Same treatment as a saved note: the meeting softens behind an open thread.
+        // The meeting softens behind an open thread, and behind recording consent.
         // Asked for even mid-recording — reading an answer over a transcript that's
         // still scrolling is harder than losing sight of it for a moment.
-        .blur(radius: showsAsk && askThreadOpen ? 14 : 0)
+        .blur(radius: (showsAsk && askThreadOpen) || consenting ? 14 : 0)
         .animation(.easeInOut(duration: 0.2), value: askThreadOpen)
+        .animation(.easeInOut(duration: 0.2), value: consenting)
         .overlay(alignment: .bottom) { askBar }
         .navigationTitle("")
         .detailPanelBackground(inset: !showStartOverlay)
@@ -1969,8 +3726,14 @@ private struct SessionDetailView: View {
                     if let onSearch {
                         glassButton(systemName: "magnifyingglass", help: "Search notes", action: onSearch)
                     }
-                    glassButton(systemName: "waveform.badge.mic", help: "Start",
-                                emphasized: true, action: onStart)
+                    HStack(spacing: 4) {
+                        NoteLanguageButton(selected: extraLanguages,
+                                           choices: languageChoices,
+                                           glass: true,
+                                           onChange: onExtraLanguages)
+                        glassButton(systemName: "waveform.badge.mic", help: "Start",
+                                    emphasized: true, action: onStart)
+                    }
                     if let onTasks {
                         glassButton(systemName: "checklist", help: "All Tasks", action: onTasks)
                     }
@@ -2023,56 +3786,57 @@ private struct SessionDetailView: View {
             .allowsHitTesting(false)
     }
 
-    /// Solid over the toolbar, then eased rather than linear away from it — most of
-    /// the depth goes to the last, faintest stretch, which is where a straight ramp
-    /// gives itself away.
-    private static func topBlurRamp(hold: CGFloat) -> Gradient {
-        let rest = 1 - hold
-        return Gradient(stops: [
-            .init(color: .black, location: 0),
-            .init(color: .black, location: hold),
-            .init(color: .black.opacity(0.72), location: hold + rest * 0.22),
-            .init(color: .black.opacity(0.42), location: hold + rest * 0.44),
-            .init(color: .black.opacity(0.18), location: hold + rest * 0.66),
-            .init(color: .black.opacity(0.05), location: hold + rest * 0.85),
-            .init(color: .clear, location: 1)
-        ])
-    }
-
-    /// Frosts the strip the transcript passes through on its way out of view, so a
-    /// line thins away under the toolbar rather than crossing it sharply.
-    /// `withinWindow` blending blurs the panes already drawn beneath it, which keeps
-    /// this to one rendering of content that changes on every recognized token.
+    /// Covers the strip the transcript passes through, then eases that cover away.
+    /// Light uses the solid card color. Dark uses the note's own glass, so the
+    /// wallpaper shows through instead of a flat gray slab.
     @ViewBuilder private var topBlur: some View {
         if !showStartOverlay {
-            // Solid across the band the toolbar occupies, then falling off below it.
             let hold = titleBand - DetailPanel.top
             let height = hold + Self.topBlurFalloff
-            VisualEffectView(material: .fullScreenUI, blendingMode: .withinWindow)
-                .frame(height: height)
-                // Shape and ramp in one mask, sized to the band itself — the insets
-                // below are applied outside it, so the corners land on the panel's
-                // edges rather than the window's. Square, full-width frost read as a
-                // stripe laid over the gutters and the panel's rounded top.
-                .mask {
-                    UnevenRoundedRectangle(topLeadingRadius: DetailPanel.radius,
-                                           bottomLeadingRadius: 0,
-                                           bottomTrailingRadius: 0,
-                                           topTrailingRadius: DetailPanel.radius,
-                                           style: .continuous)
-                        .fill(
-                            LinearGradient(gradient: Self.topBlurRamp(hold: hold / height),
-                                           startPoint: .top, endPoint: .bottom)
-                        )
+            let shape = UnevenRoundedRectangle(topLeadingRadius: DetailPanel.radius,
+                                               bottomLeadingRadius: 0,
+                                               bottomTrailingRadius: 0,
+                                               topTrailingRadius: DetailPanel.radius,
+                                               style: .continuous)
+            Group {
+                if scheme == .dark {
+                    VisualEffectView(material: .sidebar)
+                        .mask {
+                            shape.fill(
+                                LinearGradient(gradient: Self.topFade(color: .black, hold: hold / max(height, 1)),
+                                               startPoint: .top, endPoint: .bottom)
+                            )
+                        }
+                } else {
+                    shape.fill(
+                        LinearGradient(gradient: Self.topFade(color: Self.panelFadeColor(scheme), hold: hold / max(height, 1)),
+                                       startPoint: .top, endPoint: .bottom)
+                    )
                 }
-                // The same margins the clip uses, so the band's edges and top corners
-                // sit exactly on the cut rather than near it.
-                .padding(.horizontal, DetailPanel.leading)
-                .padding(.top, DetailPanel.top)
-                // Up over the title band, where the panes now scroll.
-                .ignoresSafeArea(edges: .top)
-                .allowsHitTesting(false)
+            }
+            .frame(height: height)
+            .clipShape(shape)
+            .padding(.horizontal, DetailPanel.leading)
+            .padding(.top, DetailPanel.top)
+            .ignoresSafeArea(edges: .top)
+            .allowsHitTesting(false)
         }
+    }
+
+    fileprivate static func panelFadeColor(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(nsColor: .windowBackgroundColor) : Color(white: 0.985)
+    }
+
+    /// Solid over the toolbar, then eased away below it.
+    private static func topFade(color: Color, hold: CGFloat) -> Gradient {
+        let rest = 1 - hold
+        return Gradient(stops: [
+            .init(color: color, location: 0),
+            .init(color: color, location: max(hold, 0)),
+            .init(color: color.opacity(0.55), location: hold + rest * 0.35),
+            .init(color: color.opacity(0.18), location: hold + rest * 0.68),
+            .init(color: color.opacity(0), location: 1)
+        ])
     }
 
     /// What the ask field answers from during a recording: nothing is on disk yet
@@ -2158,6 +3922,76 @@ private struct SessionDetailView: View {
     }
 }
 
+/// Presents meeting prompts on the notch without adding more modifiers to
+/// `ContentView.body`, which is already at the type-checker's limit.
+private struct MeetingNotchBridge: View {
+    @ObservedObject var meetings: MeetingDetector
+    @ObservedObject var notch: NotchModel
+    var onRevealRecording: () -> Void = {}
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: meetings.clearEndPromptID) { _, _ in
+                if case .meeting(.ended) = notch.mode { notch.dismiss() }
+            }
+            .onChange(of: notch.revealRecordingNote) { _, reveal in
+                if reveal { onRevealRecording() }
+            }
+            .onAppear {
+                if notch.revealRecordingNote { onRevealRecording() }
+            }
+            .onChange(of: meetings.notchPromptID) { _, _ in
+                guard let prompt = meetings.notchPrompt else { return }
+                notch.meetingIcon = meetings.meetingIcon
+                notch.startingTitle = meetings.startingMeeting?.title ?? ""
+                notch.startingDetail = meetings.startingMeeting?.detail ?? ""
+                notch.startingJoinURL = meetings.startingMeeting?.joinURL
+                notch.badgeTitle = meetings.startingMeeting?.title
+                    ?? meetings.detected?.title ?? "Meeting"
+                notch.badgeStart = meetings.startingMeeting?.start
+                notch.badgeEnd = meetings.startingMeeting?.end
+                if notch.joinedFromCalendar { return }
+                notch.badgeShowsConsent = false
+                // End & Summarize is only for a transcription still running.
+                // Stopping it yourself, then leaving, stays quiet.
+                if prompt == .ended, notch.capture?.isActive != true { return }
+                notch.mode = .meeting(prompt)
+                NotchController.shared.presentPrompt()
+            }
+    }
+}
+
+// MARK: - Meeting context
+
+private struct MeetingContextCard: View {
+    var body: some View {
+        HStack(spacing: 10) {
+            Image("GoogleMeet")
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 28, height: 28)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Google Meet on Chrome")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("In Chrome: View > Developer > Allow JavaScript from Apple Events")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 12)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .glassEffect(AppAppearance.glass(), in: .rect(cornerRadius: 14))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(.primary.opacity(0.1), lineWidth: 1)
+        }
+    }
+}
+
 // MARK: - Recording consent
 
 private struct RecordingConsentPanel: View {
@@ -2167,11 +4001,10 @@ private struct RecordingConsentPanel: View {
 
     var body: some View {
         ZStack {
-            // Block the transcript and toolbar surface until the user makes a
-            // deliberate choice. Unlike Ask, clicking outside does not accept
-            // or dismiss this compliance reminder.
+            // Blocks the note until the user makes a deliberate choice. The
+            // toolbar and sidebar stay put, the same way chat does. Unlike
+            // Ask, clicking the note does not accept or dismiss this reminder.
             Color.clear
-                .ignoresSafeArea()
                 .contentShape(Rectangle())
 
             GeometryReader { geometry in
@@ -2237,15 +4070,6 @@ private struct RecordingConsentPanel: View {
                 .scrollIndicators(.hidden)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .glassEffect(
-                AppAppearance.glass(),
-                in: .rect(cornerRadius: 20)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(.primary.opacity(0.1), lineWidth: 1)
-            }
-            .padding(12)
         }
         .accessibilityAddTraits(.isModal)
         .onExitCommand(perform: onCancel)
@@ -2297,15 +4121,11 @@ private struct NoteAskBar: View {
     /// What the panes leave clear at the bottom for the field.
     static let clearance: CGFloat = 46
     /// Narrow enough to read as a field at the foot of the note rather than a second
-    /// pane.
-    private static let width: CGFloat = 380
-    /// The conversation gets more room than the field it's typed into: it has to hold
-    /// answers, and it has no card around it to keep tidy.
-    private static let threadWidth: CGFloat = 620
-    /// Past this the conversation scrolls rather than climbing the note.
-    private static let threadHeight: CGFloat = 340
-    private static let topFade: CGFloat = 26
-    private static let bottomFade: CGFloat = 16
+    /// pane. Home uses the same width.
+    fileprivate static let width: CGFloat = 380
+    /// Past this the conversation scrolls. The cap is the space above the field,
+    /// so a long thread can reach the top of the note instead of stopping short.
+    private static let fieldAllowance: CGFloat = 72
 
     @Environment(\.colorScheme) private var scheme
     @State private var query = ""
@@ -2327,11 +4147,13 @@ private struct NoteAskBar: View {
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            dismissCatcher
-            content
-                .padding(.horizontal, 20)
-                .padding(.bottom, 12)
+        GeometryReader { geo in
+            ZStack(alignment: .bottom) {
+                dismissCatcher
+                content(maxThread: max(geo.size.height - Self.fieldAllowance, 80))
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 12)
+            }
         }
         .onChange(of: focusRequest) { _, _ in focusTick += 1 }
         .onChange(of: url) { old, new in
@@ -2377,24 +4199,21 @@ private struct NoteAskBar: View {
     /// No card around the conversation: the blur behind it is what separates it from
     /// the note, and a card only added an empty rectangle whenever the answers were
     /// shorter than it was.
-    @ViewBuilder private var content: some View {
+    @ViewBuilder private func content(maxThread: CGFloat) -> some View {
         if threadOpen && !turns.isEmpty {
             VStack(spacing: 8) {
-                thread
+                thread(maxHeight: maxThread)
                 inputBar.frame(maxWidth: Self.width)
             }
-            .frame(maxWidth: Self.threadWidth)
+            .frame(maxWidth: .infinity)
             .onExitCommand(perform: close)
         } else {
             inputBar.frame(maxWidth: Self.width)
         }
     }
 
-    /// Measured off the conversation instead of asked for with `ViewThatFits`, which
-    /// took the scrolling branch even for two lines and left them stranded at the top of
-    /// a 340pt box. Sized to the turns, a short thread sits just above the field; past
-    /// the cap it scrolls, anchored to the bottom so it opens on the latest answer.
-    private var thread: some View {
+    /// Sized to the turns, up to the top of the note. Taller than that, it scrolls.
+    private func thread(maxHeight: CGFloat) -> some View {
         ScrollView {
             turnList
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
@@ -2403,8 +4222,7 @@ private struct NoteAskBar: View {
         }
         .defaultScrollAnchor(.bottom)
         .scrollIndicators(.hidden)
-        .frame(height: min(max(contentHeight, 1), Self.threadHeight))
-        .mask { threadFade }
+        .frame(height: min(max(contentHeight, 1), maxHeight))
     }
 
     private var turnList: some View {
@@ -2412,23 +4230,8 @@ private struct NoteAskBar: View {
             ForEach(turns) { turnView($0) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        // Keeps the ends of the conversation out of the fades, so a short answer is
-        // never dimmed for sitting where it fits.
-        .padding(.top, Self.topFade)
-        .padding(.bottom, Self.bottomFade)
-    }
-
-    /// A long answer dissolves at both ends instead of being sliced: a hard edge
-    /// through the middle of a sentence reads as a rendering fault, where a fade
-    /// reads as more to scroll to.
-    private var threadFade: some View {
-        VStack(spacing: 0) {
-            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                .frame(height: Self.topFade)
-            Color.black
-            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                .frame(height: Self.bottomFade)
-        }
+        .padding(.top, 8)
+        .padding(.bottom, 8)
     }
 
     /// The answer and its thinking dots, drawn on the blurred note behind them. White
@@ -2450,8 +4253,7 @@ private struct NoteAskBar: View {
             AnswerText(
                 text: turn.text,
                 tint: turn.text == CloudLLM.setupHint
-                    ? Color(nsColor: .systemRed) : answerTint,
-                bold: true
+                    ? Color(nsColor: .systemRed) : answerTint
             )
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -2551,6 +4353,315 @@ private struct NoteAskBar: View {
 
 // MARK: - AI prompt panel
 
+/// Open tasks gathered for the chat. The full list is kept so checking one
+/// does not erase tasks that are already done.
+private struct ChatTaskRef: Equatable, Identifiable {
+    let noteURL: URL
+    let noteTitle: String
+    let taskID: UUID
+    var id: String { noteURL.path + taskID.uuidString }
+}
+
+/// A larger task. The refs are the real checkboxes underneath it.
+private struct ChatTaskGroup: Identifiable, Equatable {
+    var id: String
+    var title: String
+    var owner: String
+    var refs: [ChatTaskRef]
+}
+
+private struct ChatTaskNote: Identifiable, Equatable {
+    let url: URL
+    let title: String
+    var tasks: [TaskItem]
+    /// Tasks that were open when the card opened, so a check stays visible.
+    var shown: Set<UUID>
+    var id: URL { url }
+
+    var visible: [TaskItem] { tasks.filter { shown.contains($0.id) } }
+    var remaining: Int { visible.filter { !$0.done }.count }
+}
+
+private struct ChatTasks: Equatable {
+    var notes: [ChatTaskNote]
+    var summary: String
+    var groups: [ChatTaskGroup]
+    /// False while the grouping call is still running.
+    var settled = false
+
+    var remaining: Int { notes.reduce(0) { $0 + $1.remaining } }
+
+    func countSummary() -> String {
+        let taskWord = remaining == 1 ? "task" : "tasks"
+        let noteWord = notes.count == 1 ? "note" : "notes"
+        return "\(remaining) open \(taskWord) in \(notes.count) \(noteWord)."
+    }
+
+    func task(for ref: ChatTaskRef) -> TaskItem? {
+        notes.first { $0.url == ref.noteURL }?.tasks.first { $0.id == ref.taskID }
+    }
+
+    func remaining(in group: ChatTaskGroup) -> Int {
+        group.refs.filter { ref in
+            guard let task = task(for: ref) else { return false }
+            return !task.done
+        }.count
+    }
+
+    /// The group whose title or tasks share the most words with this task.
+    func bestGroupIndex(for text: String) -> Int? {
+        let words = Self.meaningfulWords(text)
+        guard !words.isEmpty else { return nil }
+        var best: (index: Int, score: Int)?
+        for (index, group) in groups.enumerated() {
+            var score = words.intersection(Self.meaningfulWords(group.title)).count * 2
+            for ref in group.refs.prefix(4) {
+                guard let task = task(for: ref) else { continue }
+                score += words.intersection(Self.meaningfulWords(task.text)).count
+            }
+            guard score > 0 else { continue }
+            if best == nil || score > best!.score { best = (index, score) }
+        }
+        return best?.index
+    }
+
+    private static func meaningfulWords(_ text: String) -> Set<String> {
+        Set(normalize(text).split(separator: " ").map(String.init).filter { $0.count > 3 })
+    }
+
+    /// One closed group per note, used when the model does not answer.
+    func noteGroups() -> [ChatTaskGroup] {
+        notes.map { note in
+            ChatTaskGroup(
+                id: note.url.path,
+                title: note.title,
+                owner: "",
+                refs: note.visible.map {
+                    ChatTaskRef(noteURL: note.url, noteTitle: note.title, taskID: $0.id)
+                }
+            )
+        }
+    }
+
+    /// The numbered lines the model sees, in the same order as `catalog`.
+    func numberedLines() -> (lines: [String], catalog: [ChatTaskRef]) {
+        var lines: [String] = []
+        var catalog: [ChatTaskRef] = []
+        for note in notes {
+            for task in note.visible {
+                catalog.append(ChatTaskRef(noteURL: note.url, noteTitle: note.title, taskID: task.id))
+                lines.append("\(catalog.count). \(task.text)")
+            }
+        }
+        return (lines, catalog)
+    }
+
+    /// Fills groups from the model's JSON. Note-titled groups and Other are ignored,
+    /// so those tasks stay unplaced for another pass. Returns how many tasks are placed.
+    mutating func absorb(_ modelText: String, catalog: [ChatTaskRef], assignOnly: Bool = false) -> Int {
+        guard let parsed = Self.parseGroups(modelText) else { return placedCount(in: catalog) }
+        if !parsed.summary.isEmpty { summary = parsed.summary }
+        let banned = Set(notes.map { Self.normalize($0.title) })
+        var placed = Set(groups.flatMap { $0.refs.map(\.id) })
+        for raw in parsed.groups {
+            let owner = Self.cleanOwner(raw.owner)
+            var title = raw.title
+            let recovered = Self.cleanTitle(&title, owner: owner)
+            let person = owner.isEmpty ? recovered : owner
+            guard !title.isEmpty, title.caseInsensitiveCompare("Other") != .orderedSame else { continue }
+            guard title.split(separator: " ").count >= 2 else { continue }
+            guard !banned.contains(Self.normalize(title)) else { continue }
+            let candidates = raw.numbers.compactMap { number -> ChatTaskRef? in
+                guard number >= 1, number <= catalog.count else { return nil }
+                return catalog[number - 1]
+            }
+            guard !candidates.isEmpty else { continue }
+            if Self.repeatsTask(title, refs: candidates, in: self) { continue }
+            let key = Self.normalize(title)
+            let existing = groups.firstIndex(where: { Self.normalize($0.title) == key })
+            if assignOnly, existing == nil { continue }
+            let refs = candidates.filter { placed.insert($0.id).inserted }
+            guard !refs.isEmpty else { continue }
+            if let existing {
+                groups[existing].refs.append(contentsOf: refs)
+                if groups[existing].owner.isEmpty { groups[existing].owner = person }
+            } else {
+                groups.append(ChatTaskGroup(
+                    id: "group-\(groups.count)-\(key)",
+                    title: title,
+                    owner: person,
+                    refs: Array(refs)
+                ))
+            }
+        }
+        return placedCount(in: catalog)
+    }
+
+    func unplacedNumbers(in catalog: [ChatTaskRef]) -> [Int] {
+        let placed = Set(groups.flatMap { $0.refs.map(\.id) })
+        return catalog.enumerated().compactMap { offset, ref in
+            placed.contains(ref.id) ? nil : offset + 1
+        }
+    }
+
+    func placedCount(in catalog: [ChatTaskRef]) -> Int {
+        catalog.count - unplacedNumbers(in: catalog).count
+    }
+
+    /// The summary is the groups on screen, so it cannot mention work that has no row.
+    func summaryFromGroups() -> String {
+        let parts = groups.map(\.title)
+        guard !parts.isEmpty else { return "" }
+        if parts.count == 1 { return parts[0] }
+        let shown = parts.prefix(4)
+        if parts.count <= 4 {
+            let head = shown.dropLast().joined(separator: ", ")
+            return "\(head), and \(shown.last ?? "")"
+        }
+        return shown.joined(separator: ", ") + ", and \(parts.count - 4) more"
+    }
+
+    private struct ParsedGroup {
+        var title: String
+        var owner: String
+        var numbers: [Int]
+    }
+
+    private static func parseGroups(_ modelText: String) -> (summary: String, groups: [ParsedGroup])? {
+        guard let start = modelText.firstIndex(of: "{"),
+              let end = modelText.lastIndex(of: "}"),
+              start <= end,
+              let data = String(modelText[start...end]).data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        let rawGroups: [[String: Any]]
+        if let typed = object["groups"] as? [[String: Any]] {
+            rawGroups = typed
+        } else if let loose = object["groups"] as? [Any] {
+            rawGroups = loose.compactMap { $0 as? [String: Any] }
+        } else {
+            return nil
+        }
+        let parsed = rawGroups.compactMap { raw -> ParsedGroup? in
+            let title = (raw["title"] as? String) ?? ""
+            guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return ParsedGroup(
+                title: title,
+                owner: (raw["owner"] as? String) ?? "",
+                numbers: numbers(in: raw["tasks"])
+            )
+        }
+        guard !parsed.isEmpty else { return nil }
+        let summary = (object["summary"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (summary, parsed)
+    }
+
+    /// Theme names from a naming pass. Note titles and one-word leftovers are dropped.
+    static func themeNames(from modelText: String, banned: Set<String>) -> [String] {
+        guard let start = modelText.firstIndex(of: "{"),
+              let end = modelText.lastIndex(of: "}"),
+              start <= end,
+              let data = String(modelText[start...end]).data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return [] }
+        var raw: [String] = []
+        if let themes = object["themes"] as? [String] {
+            raw = themes
+        } else if let themes = object["themes"] as? [Any] {
+            raw = themes.compactMap { $0 as? String }
+        } else if let groups = object["groups"] as? [[String: Any]] {
+            raw = groups.compactMap { $0["title"] as? String }
+        }
+        var seen: Set<String> = []
+        var names: [String] = []
+        for theme in raw {
+            let title = theme.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = normalize(title)
+            guard !title.isEmpty, !banned.contains(key), seen.insert(key).inserted else { continue }
+            guard title.caseInsensitiveCompare("Other") != .orderedSame else { continue }
+            guard title.split(separator: " ").count >= 3 else { continue }
+            names.append(title)
+        }
+        return names
+    }
+
+    private static func numbers(in value: Any?) -> [Int] {
+        guard let items = value as? [Any] else { return [] }
+        return items.compactMap { item in
+            if let number = item as? Int { return number }
+            if let number = item as? NSNumber { return number.intValue }
+            if let text = item as? String { return Int(text) }
+            return nil
+        }
+    }
+
+    static func normalize(_ text: String) -> String {
+        text.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    /// The title is only the work. A pipe, or a person after one, is not part of it.
+    private static func cleanTitle(_ title: inout String, owner: String) -> String {
+        let pieces = title.components(separatedBy: "|")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard let first = pieces.first else {
+            title = ""
+            return ""
+        }
+        title = first
+        let extra = pieces.dropFirst().first { looksLikeName($0) } ?? ""
+        return owner.isEmpty ? extra : ""
+    }
+
+    private static func cleanOwner(_ raw: String) -> String {
+        let pieces = raw.components(separatedBy: "|")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { looksLikeName($0) }
+        return pieces.first ?? ""
+    }
+
+    private static func looksLikeName(_ text: String) -> Bool {
+        let words = text.split(separator: " ").map(String.init)
+        guard (1...4).contains(words.count) else { return false }
+        return words.allSatisfy { word in
+            guard let first = word.first else { return false }
+            return first.isUppercase
+        }
+    }
+
+    /// A one-task group whose title is the task itself is not a grouping.
+    private static func repeatsTask(_ title: String, refs: [ChatTaskRef], in tasks: ChatTasks) -> Bool {
+        guard refs.count == 1, let task = tasks.task(for: refs[0]) else { return false }
+        let named = normalize(title)
+        let spoken = normalize(task.text)
+        guard !named.isEmpty, !spoken.isEmpty else { return false }
+        return spoken == named || spoken.hasPrefix(named) || named.hasPrefix(spoken)
+    }
+
+    @MainActor
+    static func load(from store: SessionStore) -> ChatTasks {
+        var notes: [ChatTaskNote] = []
+        for group in store.groups {
+            for file in group.files where !file.isSeriesDocument {
+                let tasks = store.loadTasks(file.url)
+                let open = tasks.filter { !$0.done }
+                guard !open.isEmpty else { continue }
+                notes.append(ChatTaskNote(
+                    url: file.url,
+                    title: file.title,
+                    tasks: tasks,
+                    shown: Set(open.map(\.id))
+                ))
+            }
+        }
+        return ChatTasks(notes: notes, summary: "", groups: [], settled: false)
+    }
+}
+
 private struct AIMessage: Identifiable {
     enum Role { case you, ai }
     let id = UUID()
@@ -2558,6 +4669,10 @@ private struct AIMessage: Identifiable {
     var text: String
     var isThinking: Bool = false
     var sources: [AskSource] = []
+    /// The import reading, drawn under the reply. Only the latest one is set.
+    var review: ImportReview? = nil
+    /// Open tasks drawn under the reply, with checkboxes that write the note.
+    var tasks: ChatTasks? = nil
 }
 
 /// Floating "Ask AI" surface. Starts as a lone glass pill centered in the
@@ -2567,24 +4682,42 @@ private struct AIMessage: Identifiable {
 private struct AIPanel: View {
     @Binding var isPresented: Bool
     @ObservedObject var engine: AskEngine
+    @ObservedObject var store: SessionStore
     /// The saved note in view, if any. Present → the `@ current note` chip is
     /// offered and scopes the query to that file; nil → scope is all notes.
     let currentNoteURL: URL?
+    /// A question typed on Home. Consumed once, then the panel runs it.
+    @Binding var seed: String
     /// Opens a note (from a citation / source chip) in the main window.
     let onOpenNote: (URL) -> Void
+    /// Home only. Files a confirmed import.
+    let onCommitImport: (ImportCommit) -> URL?
+    /// Home asks this instead of a question. The panel answers it itself.
+    static let importPrompt = "\u{1}import"
+    static let tasksPrompt = "\u{1}tasks"
+    static let decisionsPrompt = "\u{1}decisions"
     @State private var query = ""
     @State private var messages: [AIMessage] = []
     @State private var hasScope: Bool
+    /// The next message is the transcript to read, after the paste prompt.
+    @State private var awaitingPaste = false
+    /// The reading on screen. Chat replies edit it until confirm.
+    @State private var importReview: ImportReview?
     @State private var hoveringChip = false
     @State private var focusTick = 0
     @State private var streamTask: Task<Void, Never>?
 
-    init(isPresented: Binding<Bool>, engine: AskEngine, currentNoteURL: URL?,
-         onOpenNote: @escaping (URL) -> Void) {
+    init(isPresented: Binding<Bool>, engine: AskEngine, store: SessionStore,
+         currentNoteURL: URL?,
+         seed: Binding<String>, onOpenNote: @escaping (URL) -> Void,
+         onCommitImport: @escaping (ImportCommit) -> URL? = { _ in nil }) {
         _isPresented = isPresented
         self.engine = engine
+        self.store = store
         self.currentNoteURL = currentNoteURL
+        _seed = seed
         self.onOpenNote = onOpenNote
+        self.onCommitImport = onCommitImport
         _hasScope = State(initialValue: currentNoteURL != nil)
     }
 
@@ -2593,77 +4726,69 @@ private struct AIPanel: View {
     }
 
     var body: some View {
-        ZStack {
-            // Invisible tap-catcher (the actual soft-focus is a real blur applied
-            // to the transcript/notes behind this panel). Tapping outside the
-            // card dismisses.
-            Color.clear
-                .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .onTapGesture(perform: close)
+        GeometryReader { geo in
+            ZStack(alignment: .bottom) {
+                Color.clear
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: close)
 
-            VStack(spacing: 0) {
-                Spacer(minLength: 0)
-                panel
-                    .frame(maxWidth: 434)
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 16)
+                VStack(spacing: 8) {
+                    if !messages.isEmpty {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 10) {
+                                ForEach(messages) { messageView($0) }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 8)
+                            .padding(.bottom, 8)
+                        }
+                        .defaultScrollAnchor(.bottom)
+                        .scrollIndicators(.hidden)
+                        .frame(maxHeight: max(geo.size.height - 120, 80))
+                    }
+                    inputBar
+                        .frame(width: NoteAskBar.width)
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
+                .frame(maxWidth: .infinity, alignment: .bottom)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onExitCommand(perform: close)
-        .onAppear { focusTick += 1 }
+        .onAppear {
+            focusTick += 1
+            consumeSeed()
+        }
+        .onChange(of: seed) { _, _ in consumeSeed() }
         .onDisappear { streamTask?.cancel() }
     }
 
-    // The input is always rendered with the same interior padding so it sits at
-    // the same spot whether it's alone or docked at the bottom of the card —
-    // sending never shifts the field.
-    @ViewBuilder private var panel: some View {
-        if messages.isEmpty {
-            inputBar.padding(6)
-        } else {
-            VStack(spacing: 0) {
-                header
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(messages) { messageView($0) }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 10)
-                }
-                .frame(maxHeight: 340)
-                inputBar.padding(6)
-            }
-            .glassEffect(AppAppearance.glass(), in: RoundedRectangle(cornerRadius: 22))
-        }
+    @ViewBuilder private var inputBar: some View {
+        inputControls
+            .glassEffect(
+                AppAppearance.glass(interactive: true),
+                in: RoundedRectangle(cornerRadius: awaitingPaste ? 14 : 22, style: .continuous)
+            )
+            .animation(.easeInOut(duration: 0.22), value: awaitingPaste)
     }
 
-    private var header: some View {
-        HStack {
-            Spacer()
-            Button(action: close) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 10)
-        .padding(.top, 10)
-    }
-
-    private var inputBar: some View {
-        HStack(spacing: 10) {
+    private var inputControls: some View {
+        HStack(alignment: awaitingPaste ? .bottom : .center, spacing: 10) {
             if hasScope { scopeChip }
-            AIInputField(text: $query,
-                         placeholder: "Ask anything",
-                         focusTick: focusTick,
-                         onSubmit: send,
-                         onBackspaceEmpty: {
-                             if hasScope { hasScope = false }
-                         })
+            if awaitingPaste {
+                ImportPasteBox(text: $query, focusTick: focusTick, onSubmit: send)
+                    .frame(height: 96)
+            } else {
+                AIInputField(text: $query,
+                             placeholder: importReview == nil ? "Ask anything" : "Adjust or confirm",
+                             focusTick: focusTick,
+                             onSubmit: send,
+                             onBackspaceEmpty: {
+                                 if hasScope { hasScope = false }
+                             })
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Button(action: send) {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 13, weight: .bold))
@@ -2677,7 +4802,6 @@ private struct AIPanel: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .glassEffect(AppAppearance.glass(interactive: true), in: .capsule)
     }
 
     // Hovering swaps the leading "@" for an "x"; clicking (or backspace on an
@@ -2709,13 +4833,21 @@ private struct AIPanel: View {
         } else {
             VStack(alignment: .leading, spacing: 5) {
                 if message.isThinking && message.text.isEmpty {
-                    ThinkingDots()
-                } else {
+                    ThinkingDots(tint: Color(nsColor: .systemBlue))
+                } else if !message.text.isEmpty {
                     AnswerText(
                         text: message.text,
                         tint: message.text == CloudLLM.setupHint
-                            ? Color(nsColor: .systemRed) : .blue
+                            ? Color(nsColor: .systemRed) : .primary
                     )
+                }
+                if let review = message.review {
+                    ImportReviewCard(review: review, onConfirm: { commit(review) })
+                }
+                if let tasks = message.tasks {
+                    OpenTasksCard(tasks: tasks, onOpenNote: onOpenNote) { url, task in
+                        toggleTask(url, task)
+                    }
                 }
                 if !message.sources.isEmpty {
                     FlowLayout(spacing: 6) {
@@ -2724,7 +4856,7 @@ private struct AIPanel: View {
                                 HStack(spacing: 4) {
                                     Text("\(index + 1)")
                                         .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(Color.blue)
+                                        .foregroundStyle(Color(nsColor: .systemBlue))
                                     Text(source.title)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
@@ -2745,9 +4877,144 @@ private struct AIPanel: View {
         }
     }
 
+    /// Home types into its own field. Once that question arrives, this panel
+    /// asks it and shows the thread.
+    private func consumeSeed() {
+        let text = seed
+        guard !text.isEmpty else { return }
+        seed = ""
+        if text == Self.importPrompt {
+            messages.append(AIMessage(role: .you, text: "Import transcript"))
+            messages.append(AIMessage(role: .ai, text: "Paste a transcript"))
+            awaitingPaste = true
+            focusTick += 1
+            return
+        }
+        if text == Self.tasksPrompt {
+            messages.append(AIMessage(role: .you, text: "Open tasks"))
+            startTasks()
+            return
+        }
+        if text == Self.decisionsPrompt {
+            messages.append(AIMessage(role: .you, text: "Recent decisions"))
+            startDecisions()
+            return
+        }
+        query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        send()
+    }
+
+    private func startTasks() {
+        var loaded = ChatTasks.load(from: store)
+        loaded.groups = loaded.noteGroups()
+        let lead = loaded.notes.isEmpty ? "Nothing is open." : ""
+        messages.append(AIMessage(role: .ai, text: lead, tasks: loaded.notes.isEmpty ? nil : loaded))
+        guard !loaded.notes.isEmpty else { return }
+        let index = messages.count - 1
+        let description = loaded.notes.map { note in
+            let lines = note.visible.map { "- \($0.text)" }.joined(separator: "\n")
+            return "\(note.title)\n\(lines)"
+        }.joined(separator: "\n\n")
+        Task { @MainActor in
+            var card = loaded
+            let summary = await within(25, { await self.engine.overviewTaskGroups(description) })
+            let trimmed = summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            card.summary = trimmed.isEmpty ? card.countSummary() : trimmed
+            card.settled = true
+            guard index < messages.count else { return }
+            messages[index].tasks = card
+        }
+    }
+
+    /// Returns the work's result, or nil when it is still running after `seconds`.
+    /// Does not wait for a model call that ignores cancellation.
+    private func within(_ seconds: Double, _ work: @escaping @MainActor () async -> String?) async -> String? {
+        let gate = ResumeGate()
+        return await withCheckedContinuation { continuation in
+            let task = Task { @MainActor in
+                let value = await work()
+                gate.resume(continuation, returning: value)
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                task.cancel()
+                gate.resume(continuation, returning: nil)
+            }
+        }
+    }
+
+    private func toggleTask(_ url: URL, _ task: TaskItem) {
+        guard let index = messages.lastIndex(where: { $0.tasks != nil }),
+              var card = messages[index].tasks,
+              let noteIndex = card.notes.firstIndex(where: { $0.url == url }),
+              let taskIndex = card.notes[noteIndex].tasks.firstIndex(where: { $0.id == task.id })
+        else { return }
+        card.notes[noteIndex].tasks[taskIndex].done.toggle()
+        messages[index].tasks = card
+        store.saveTasks(url, tasks: card.notes[noteIndex].tasks)
+        NotificationCenter.default.post(name: .threadTasksDidChange, object: url)
+    }
+
+    private func startDecisions() {
+        messages.append(AIMessage(role: .ai, text: "", isThinking: true))
+        let index = messages.count - 1
+        let notes = recentMeetingNotes()
+        Task { @MainActor in
+            let answer: String
+            if notes.isEmpty {
+                answer = "There aren't any recent meetings to read."
+            } else {
+                answer = await engine.recentDecisions(from: notes)
+                    ?? "I couldn't read the recent meetings."
+            }
+            guard index < messages.count else { return }
+            messages[index].isThinking = false
+            messages[index].text = answer
+        }
+    }
+
+    /// Notes from the same latest meetings Home lists, newest first.
+    private func recentMeetingNotes() -> String {
+        let files = store.groups.flatMap(\.files)
+            .filter { !$0.isSeriesDocument }
+            .sorted { $0.meetingDate > $1.meetingDate }
+            .prefix(5)
+        return files.map { file in
+            let text = (try? String(contentsOf: file.url, encoding: .utf8)) ?? ""
+            let parts = SessionStore.components(of: text)
+            var notes = parts.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+            if notes.count > 4000 { notes = String(notes.prefix(4000)) }
+            var body = notes
+            if notes.count < 400 {
+                let transcript = parts.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !transcript.isEmpty {
+                    body += (body.isEmpty ? "" : "\n\n") + "Transcript:\n" + String(transcript.prefix(2000))
+                }
+            }
+            if body.isEmpty { body = "(no notes)" }
+            let when = file.meetingDate.formatted(date: .abbreviated, time: .shortened)
+            return "Meeting: \(file.title)\nWhen: \(when)\n\(body)"
+        }.joined(separator: "\n\n")
+    }
+
     private func send() {
         let text = trimmed
         guard !text.isEmpty else { return }
+        if awaitingPaste {
+            awaitingPaste = false
+            query = ""
+            startReading(text)
+            return
+        }
+        if importReview != nil {
+            query = ""
+            applyFeedback(text)
+            return
+        }
+        if messages.contains(where: \.isThinking) {
+            query = ""
+            return
+        }
         let scope: AskScope = (hasScope && currentNoteURL != nil)
             ? .currentNote(currentNoteURL!) : .allNotes
 
@@ -2782,8 +5049,387 @@ private struct AIPanel: View {
         }
     }
 
+    private func startReading(_ text: String) {
+        let count = text.split(whereSeparator: \.isNewline)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            .count
+        messages.append(AIMessage(role: .you, text: "Pasted transcript · \(count) lines"))
+        messages.append(AIMessage(role: .ai, text: "", isThinking: true))
+        let index = messages.count - 1
+        let account = NSFullUserName()
+        let aliases = UserDefaults.standard.string(forKey: AppSettings.yourNamesKey) ?? ""
+        let sample = TranscriptImport.sample(of: text)
+        Task { @MainActor in
+            let modelText = await engine.completeTranscriptRecipe(sample: sample, accountName: account)
+            let review = TranscriptImport.assemble(
+                raw: text, accountName: account, aliases: aliases, modelText: modelText)
+            #if DEBUG
+            NSLog("[import] shape=%@ title=%@ model=%@",
+                  String(describing: review.shape),
+                  review.title ?? "",
+                  modelText ?? "local")
+            #endif
+            guard index < messages.count else { return }
+            messages[index].isThinking = false
+            messages[index].text = review.lead
+            messages[index].review = review
+            importReview = review
+            focusTick += 1
+        }
+    }
+
+    private func applyFeedback(_ text: String) {
+        guard let review = importReview else { return }
+        messages.append(AIMessage(role: .you, text: text))
+        switch review.applying(text) {
+        case .confirm:
+            commit(review)
+        case .updated(let next, let lead):
+            showReview(next, lead: lead)
+        case .askModel:
+            revise(review, instruction: text)
+        }
+    }
+
+    /// Asks the model for a parser rule, then reads the whole paste again.
+    private func revise(_ review: ImportReview, instruction: String) {
+        messages.append(AIMessage(role: .ai, text: "", isThinking: true))
+        let index = messages.count - 1
+        let table = review.rows.map { "\($0.read): \($0.becomes)" }.joined(separator: "\n")
+        let examples = review.exampleLines(for: instruction)
+        Task { @MainActor in
+            let modelText = await engine.reviseTranscriptRules(
+                instruction: instruction, table: table, examples: examples)
+            var next = review
+            var applied = false
+            if let modelText, let revision = TranscriptImport.revision(from: modelText) {
+                applied = next.apply(revision)
+            }
+            if !applied {
+                let phrases = review.namePhrases(in: instruction)
+                if !phrases.isEmpty {
+                    applied = next.apply(TranscriptRevision(dropNameContains: phrases))
+                }
+            }
+            #if DEBUG
+            NSLog("[import] revise %@", modelText ?? "local")
+            #endif
+            guard index < messages.count else { return }
+            messages[index].isThinking = false
+            guard applied else {
+                messages[index].text = "I couldn't apply that. Name what to ignore, or who is you."
+                return
+            }
+            for slot in messages.indices where slot != index {
+                messages[slot].review = nil
+            }
+            messages[index].text = next.lead
+            messages[index].review = next
+            importReview = next
+        }
+    }
+
+    private func showReview(_ review: ImportReview, lead: String) {
+        for index in messages.indices { messages[index].review = nil }
+        messages.append(AIMessage(role: .ai, text: lead, review: review))
+        importReview = review
+    }
+
+    private func commit(_ review: ImportReview) {
+        guard let filed = review.commit() else {
+            showReview(review, lead: "What should this note be called?")
+            return
+        }
+        if onCommitImport(filed) == nil {
+            messages.append(AIMessage(role: .ai, text: "I couldn't import that."))
+        }
+    }
+
     private func close() {
         isPresented = false
+    }
+}
+
+/// Resumes a continuation once. A timeout and a finished model call can both arrive.
+private final class ResumeGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+
+    func resume(_ continuation: CheckedContinuation<String?, Never>, returning value: String?) {
+        lock.lock()
+        let first = !resumed
+        resumed = true
+        lock.unlock()
+        if first { continuation.resume(returning: value) }
+    }
+}
+
+/// The import reading, in the same plain rows as Home. Confirm sits under the list.
+private struct ImportReviewCard: View {
+    let review: ImportReview
+    let onConfirm: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(review.rows.enumerated()), id: \.element.id) { index, row in
+                if index > 0 {
+                    Rectangle()
+                        .fill(.primary.opacity(0.12))
+                        .frame(height: 1)
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(row.read)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer(minLength: 8)
+                    Text(row.becomes)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(row.becomes == "Missing" ? Color.accentColor : .primary)
+                        .multilineTextAlignment(.trailing)
+                }
+                .padding(.vertical, 8)
+            }
+            Button(action: onConfirm) {
+                Text("Confirm")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(review.needsTitle ? Color.secondary : Color.accentColor)
+            }
+            .buttonStyle(.plain)
+            .disabled(review.needsTitle)
+            .padding(.top, 6)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Open tasks grouped into larger tasks. Sub-tasks start closed.
+private struct OpenTasksCard: View {
+    let tasks: ChatTasks
+    let onOpenNote: (URL) -> Void
+    let onToggle: (URL, TaskItem) -> Void
+    @State private var expanded: Set<String> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(tasks.remaining == 0 ? "You're all caught up" : "\(tasks.remaining) open")
+                    .font(.system(size: 15, weight: .semibold))
+                if !tasks.settled {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Summarizing")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                        ThinkingDots()
+                    }
+                } else if !tasks.summary.isEmpty {
+                    Text(tasks.summary)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if tasks.settled, tasks.groups.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(tasks.notes) { note in
+                        ForEach(note.visible) { task in
+                            subtask(ChatTaskRef(noteURL: note.url, noteTitle: note.title, taskID: task.id), task)
+                        }
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(tasks.groups.enumerated()), id: \.element.id) { index, group in
+                        if index > 0 {
+                            Rectangle()
+                                .fill(.primary.opacity(0.12))
+                                .frame(height: 1)
+                        }
+                        groupBlock(group)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func groupBlock(_ group: ChatTaskGroup) -> some View {
+        let open = expanded.contains(group.id)
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    if open { expanded.remove(group.id) } else { expanded.insert(group.id) }
+                }
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(open ? 90 : 0))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(group.title)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.leading)
+                        if !group.owner.isEmpty {
+                            Text(group.owner)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    Text("\(tasks.remaining(in: group))")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.tertiary)
+                        .monospacedDigit()
+                }
+                .contentShape(Rectangle())
+                .padding(.vertical, 8)
+            }
+            .buttonStyle(.plain)
+            if open {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(group.refs) { ref in
+                        if let task = tasks.task(for: ref) {
+                            subtask(ref, task, showsNote: false)
+                        }
+                    }
+                }
+                .padding(.leading, 18)
+                .padding(.bottom, 6)
+            }
+        }
+    }
+
+    private func subtask(_ ref: ChatTaskRef, _ task: TaskItem, showsNote: Bool = true) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 9) {
+            Button { onToggle(ref.noteURL, task) } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 9) {
+                    Image(systemName: task.done ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 15))
+                        .foregroundStyle(task.done ? Color.accentColor : Color.secondary)
+                    Text(task.text)
+                        .font(.system(size: 13))
+                        .strikethrough(task.done, color: .secondary)
+                        .foregroundStyle(task.done ? .secondary : .primary)
+                        .multilineTextAlignment(.leading)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if showsNote {
+                Spacer(minLength: 8)
+                Button { onOpenNote(ref.noteURL) } label: {
+                    Text(ref.noteTitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
+/// Multiline paste. Return keeps a line break. Command-Return sends.
+private struct ImportPasteBox: NSViewRepresentable {
+    @Binding var text: String
+    var focusTick: Int
+    var onSubmit: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = ImportScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+        let view = ImportTextView()
+        view.isEditable = true
+        view.isSelectable = true
+        view.isRichText = false
+        view.drawsBackground = false
+        view.font = .systemFont(ofSize: NSFont.systemFontSize)
+        view.textContainerInset = NSSize(width: 0, height: 1)
+        view.isVerticallyResizable = true
+        view.isHorizontallyResizable = false
+        view.autoresizingMask = [.width]
+        view.textContainer?.widthTracksTextView = true
+        view.delegate = context.coordinator
+        view.onSubmit = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onSubmit()
+        }
+        scroll.documentView = view
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let view = scroll.documentView as? ImportTextView else { return }
+        view.onSubmit = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onSubmit()
+        }
+        if view.string != text { view.string = text }
+        let width = scroll.contentSize.width
+        if width > 1, abs(view.frame.width - width) > 1 {
+            view.frame.size.width = width
+        }
+        if context.coordinator.lastFocusTick != focusTick {
+            context.coordinator.lastFocusTick = focusTick
+            DispatchQueue.main.async { view.window?.makeFirstResponder(view) }
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: ImportPasteBox
+        var lastFocusTick = -1
+        init(_ parent: ImportPasteBox) { self.parent = parent }
+
+        func textDidChange(_ notification: Notification) {
+            guard let view = notification.object as? NSTextView else { return }
+            parent.text = view.string
+            view.needsDisplay = true
+        }
+    }
+}
+
+private final class ImportScrollView: NSScrollView {
+    override func layout() {
+        super.layout()
+        guard let view = documentView else { return }
+        let width = contentSize.width
+        guard width > 1, abs(view.frame.width - width) > 1 else { return }
+        view.frame.size.width = width
+    }
+}
+
+private final class ImportTextView: NSTextView {
+    var onSubmit: () -> Void = {}
+    private let placeholder = "Paste a transcript"
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard string.isEmpty else { return }
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize),
+            .foregroundColor: NSColor.placeholderTextColor
+        ]
+        placeholder.draw(at: NSPoint(x: textContainerInset.width + 2, y: textContainerInset.height),
+                         withAttributes: attrs)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 36, event.modifierFlags.contains(.command) {
+            onSubmit()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        needsDisplay = true
     }
 }
 
@@ -2853,8 +5499,14 @@ private struct AllTasksView: View {
                 if shown.isEmpty {
                     emptyState
                 } else {
-                    ForEach(shown) { folder in
+                    ForEach(Array(shown.enumerated()), id: \.element.id) { index, folder in
                         folderSection(folder)
+                        if index < shown.count - 1 {
+                            Rectangle()
+                                .fill(.primary.opacity(0.12))
+                                .frame(height: 1)
+                                .padding(.top, 8)
+                        }
                     }
                 }
             }
@@ -2904,18 +5556,21 @@ private struct AllTasksView: View {
     }
 
     private func folderSection(_ folder: FolderTasks) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(folder.name)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .textCase(.uppercase)
+        VStack(alignment: .leading, spacing: 0) {
+            if !store.isInbox(folder.folderURL) {
+                Text(folder.name)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .textCase(.uppercase)
+                    .padding(.bottom, 4)
+            }
             ForEach(folder.notes) { note in
-                noteCard(note)
+                noteRow(note)
             }
         }
     }
 
-    private func noteCard(_ note: NoteTasks) -> some View {
+    private func noteRow(_ note: NoteTasks) -> some View {
         let remaining = note.tasks.filter { !$0.done }.count
         return VStack(alignment: .leading, spacing: 8) {
             Button { onOpenNote(note.url) } label: {
@@ -2959,12 +5614,7 @@ private struct AllTasksView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .glassEffect(AppAppearance.glass(), in: .rect(cornerRadius: 14))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(.primary.opacity(0.1), lineWidth: 1)
-        }
+        .padding(.vertical, 12)
     }
 
     /// Reads every note's tasks fresh, keeping only notes that have at least one.
@@ -3133,7 +5783,7 @@ private struct FlowLayout: Layout {
 /// Three dots that fill in sequence and loop — the Ask "thinking" indicator.
 private struct ThinkingDots: View {
     /// Matches whatever the answer it precedes will be drawn in.
-    var tint: Color = .blue
+    var tint: Color = Color(nsColor: .systemBlue)
     @State private var phase = 0
     private let timer = Timer.publish(every: 0.35, on: .main, in: .common).autoconnect()
 
@@ -3186,17 +5836,36 @@ struct SetupToggleStyle: ToggleStyle {
     }
 }
 
+/// Reports focus from the click itself. NSTextField's editing callbacks wait
+/// until the first character, so a click never showed the suggestion pills.
+private final class FocusTextField: NSTextField {
+    var onFocus: () -> Void = {}
+    var onBlur: () -> Void = {}
+
+    override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)
+        onFocus()
+    }
+
+    override func textDidEndEditing(_ notification: Notification) {
+        super.textDidEndEditing(notification)
+        onBlur()
+    }
+}
+
 private struct AIInputField: NSViewRepresentable {
     @Binding var text: String
     var placeholder: String
     var focusTick: Int
     var onSubmit: () -> Void
     var onBackspaceEmpty: () -> Void
+    var onFocus: () -> Void = {}
+    var onBlur: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSTextField {
-        let field = NSTextField(string: text)
+        let field = FocusTextField(string: text)
         field.placeholderString = placeholder
         field.isBordered = false
         field.drawsBackground = false
@@ -3208,6 +5877,12 @@ private struct AIInputField: NSViewRepresentable {
         field.lineBreakMode = .byTruncatingTail
         field.delegate = context.coordinator
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.onFocus = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onFocus()
+        }
+        field.onBlur = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onBlur()
+        }
         return field
     }
 
@@ -3231,6 +5906,14 @@ private struct AIInputField: NSViewRepresentable {
             parent.text = field.stringValue
         }
 
+        func controlTextDidBeginEditing(_ obj: Notification) {
+            parent.onFocus()
+        }
+
+        func controlTextDidEndEditing(_ obj: Notification) {
+            parent.onBlur()
+        }
+
         func control(_ control: NSControl, textView: NSTextView,
                      doCommandBy commandSelector: Selector) -> Bool {
             switch commandSelector {
@@ -3250,6 +5933,15 @@ private struct AIInputField: NSViewRepresentable {
     }
 }
 
+/// Spinner to the right of a pill's status word. Same size on Summarizing and Slack.
+private struct PillSpinner: View {
+    var body: some View {
+        ProgressView()
+            .controlSize(.small)
+            .frame(width: 14, height: 14)
+    }
+}
+
 /// Which template Enhance will use and the button that runs it, as one capsule under
 /// the note's title: the name reads as a caption on the note it belongs to, and the
 /// action sits at the end of the sentence it describes.
@@ -3257,6 +5949,22 @@ private struct AIInputField: NSViewRepresentable {
 /// Was a toolbar item, where the name had to be capped hard enough to keep the whole
 /// trailing run out of the window's >> overflow menu. Here it only has to share a
 /// line with the title.
+/// Outline capsule shared by the date, summary, Slack, and tasks chips.
+private struct OutlineChip: ViewModifier {
+    static let height: CGFloat = 30
+
+    func body(content: Content) -> some View {
+        content
+            .font(.system(size: 13))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 12)
+            .frame(height: Self.height)
+            .overlay {
+                Capsule().strokeBorder(.primary.opacity(0.16), lineWidth: 1)
+            }
+    }
+}
+
 private struct EnhanceBar: View {
     @ObservedObject var templates: EnhanceTemplateStore
     /// Empty selects Thread's built-in Default; otherwise a template's UUID string.
@@ -3288,12 +5996,11 @@ private struct EnhanceBar: View {
         // as sliding under the button.
         HStack(spacing: 8) {
             cappedTemplateMenu
-            runButton
+            if !isEnhancing {
+                runButton
+            }
         }
-        .padding(.leading, 4)
-        .padding(.trailing, 3)
-        .padding(.vertical, 3)
-        .background(Capsule().fill(Color.primary.opacity(0.07)))
+        .modifier(OutlineChip())
     }
 
     /// The cap sits out here, around the menu, because a `Menu` lays its label out
@@ -3328,7 +6035,6 @@ private struct EnhanceBar: View {
     private var templateMenu: some View {
         Menu {
             Picker("Template", selection: $selectedID) {
-                Text("Default").tag("")
                 ForEach(templates.templates) { template in
                     Text(template.name.isEmpty ? "Untitled Template" : template.name)
                         .tag(template.id.uuidString)
@@ -3348,12 +6054,14 @@ private struct EnhanceBar: View {
                 Image(systemName: "list.bullet.rectangle")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
-                Text(name)
-                    .font(.system(size: 12, weight: .semibold))
+                Text(isEnhancing ? "Summarizing" : name)
+                    .font(.system(size: 13))
                     .lineLimit(1)
+                if isEnhancing {
+                    PillSpinner()
+                }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .padding(.horizontal, 2)
             .background {
                 if hoveringName { Capsule().fill(Color.primary.opacity(0.08)) }
             }
@@ -3366,9 +6074,11 @@ private struct EnhanceBar: View {
         // box on the note.
         .menuStyle(.button)
         .buttonStyle(.plain)
+        .controlSize(.small)
         .onHover { hoveringName = $0 }
-        .accessibilityLabel("Enhance template")
-        .help("Enhance template: \(name)")
+        .disabled(isEnhancing)
+        .accessibilityLabel(isEnhancing ? "Summarizing" : "Enhance template")
+        .help(isEnhancing ? "Summarizing" : "Enhance template: \(name)")
     }
 
     /// Runs the enhance, circular and at the capsule's trailing end: the name says
@@ -3403,7 +6113,7 @@ private struct EnhanceBar: View {
                         .compositingGroup()
                 }
             }
-            .frame(width: 24, height: 24)
+            .frame(width: 18, height: 18)
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -3423,8 +6133,153 @@ private struct EnhanceBar: View {
     private static let labelChrome: CGFloat = 32
 
     private static func nameWidth(_ name: String) -> CGFloat {
-        let font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        let font = NSFont.systemFont(ofSize: 13)
         return ceil((name as NSString).size(withAttributes: [.font: font]).width) + 1
+    }
+}
+
+/// Glass disc for the compact-window globe. The toolbar globe stays a plain glyph.
+private struct LanguageButtonChrome: ViewModifier {
+    var glass: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if glass {
+            content.glassEffect(AppAppearance.glass(interactive: true), in: .circle)
+        } else {
+            content
+        }
+    }
+}
+
+/// Translate icon beside the transcript button. Picks up to three extra languages for this note.
+private struct NoteLanguageButton: View {
+    let selected: [String]
+    let choices: [NoteLanguages.Choice]
+    var glass: Bool = false
+    let onChange: ([String]) -> Void
+    @Environment(\.colorScheme) private var scheme
+    @AppStorage(MeetingLanguageSetting.key) private var meetingLanguage = ""
+    @State private var open = false
+
+    private var defaultID: String {
+        let raw = meetingLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let locale = raw.isEmpty ? Locale.current : Locale(identifier: raw)
+        return locale.identifier(.bcp47)
+    }
+
+    private var chosen: [String] {
+        selected.filter { $0 != defaultID }
+    }
+
+    private var rows: [NoteLanguages.Choice] {
+        choices.filter { $0.id != defaultID }
+    }
+
+    private var defaultLabel: String {
+        SpeechLocaleResolver.label(for: defaultID)
+    }
+
+    var body: some View {
+        Button {
+            open.toggle()
+        } label: {
+            Image(systemName: "translate")
+                .font(.system(size: glass ? 14 : 15, weight: .medium))
+                .foregroundStyle(glyph)
+                .frame(width: glass ? 26 : 18, height: 26)
+                .background {
+                    if glass {
+                        if !chosen.isEmpty {
+                            Circle().fill(.white.opacity(0.75))
+                        } else if AppAppearance.liquidGlass {
+                            Circle().fill(Color(nsColor: .windowBackgroundColor).opacity(0.6))
+                        }
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .modifier(LanguageButtonChrome(glass: glass))
+        .help(chosen.isEmpty ? "Additional languages" : "Additional languages, \(chosen.count) of \(NoteLanguages.maxCount)")
+        .accessibilityLabel("Additional languages")
+        .accessibilityValue(chosen.isEmpty ? "None" : "\(chosen.count) selected")
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            languageList
+        }
+    }
+
+    private var glyph: AnyShapeStyle {
+        if !chosen.isEmpty { return AnyShapeStyle(Color.accentColor) }
+        if glass { return AnyShapeStyle(scheme == .dark ? Color.white : Color(white: 0.25)) }
+        return AnyShapeStyle(.primary)
+    }
+
+    private var languageList: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Additional languages")
+                .font(.system(size: 13, weight: .semibold))
+            Text("On top of \(defaultLabel).")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if rows.isEmpty {
+                Text("Loading languages…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(rows) { choice in
+                            languageRow(choice)
+                        }
+                    }
+                }
+                .frame(maxHeight: 320)
+            }
+        }
+        .padding(12)
+        .frame(width: 280)
+    }
+
+    private func languageRow(_ choice: NoteLanguages.Choice) -> some View {
+        let on = chosen.contains(choice.id)
+        let blocked = !on && chosen.count >= NoteLanguages.maxCount
+        return Button {
+            toggle(choice.id)
+        } label: {
+            HStack(spacing: 8) {
+                Text(choice.label)
+                    .font(.system(size: 13))
+                    .foregroundStyle(blocked ? .tertiary : .primary)
+                if choice.dictation {
+                    Text("dictation")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer(minLength: 8)
+                if on {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(blocked)
+        .accessibilityLabel(choice.label)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    private func toggle(_ id: String) {
+        var next = chosen
+        if let index = next.firstIndex(of: id) {
+            next.remove(at: index)
+        } else if next.count < NoteLanguages.maxCount {
+            next.append(id)
+        }
+        onChange(next)
     }
 }
 
@@ -3460,15 +6315,19 @@ private struct RecordButton: View {
                 if scheme == .dark { Circle().fill(.white.opacity(0.75)) }
             }
         }
-        .help(capture.isActive ? "Stop" : "Start")
+        .buttonStyle(.plain)
+        .help(capture.isActive ? "Stop transcribing" : "Start transcribing")
+        .accessibilityLabel(capture.isActive ? "Stop" : "Transcribe")
     }
 }
 
 private struct TranscriptView: View {
-    @ObservedObject var capture: AudioCaptureController
+    @ObservedObject var lines: LiveLines
     /// Room at the foot for the floating ask field, so the newest line can still be
     /// scrolled clear of it.
     var bottomInset: CGFloat = 0
+    @State private var lastDraftFollow = Date.distantPast
+    @AppStorage(AppSettings.transcriptFinalOnlyKey) private var finalLinesOnly = false
 
     // Committed (finalized) lines. Only changes when a result finalizes, so the
     // heavy grouped view below is rebuilt rarely — not on every draft token.
@@ -3476,26 +6335,41 @@ private struct TranscriptView: View {
         // Order by when each turn's audio *started*, not when it finalized: the
         // mic ("You") and system-audio ("Meeting") recognizers finalize
         // independently, so finalize-order can differ from spoken order.
-        capture.entries
+        lines.entries
             .sorted { $0.startedAt < $1.startedAt }
             .map {
                 TranscriptItem(id: $0.id.uuidString, speaker: $0.speaker, text: $0.text,
-                               isLive: false, speakerName: $0.speakerName)
+                               isLive: false, speakerName: $0.speakerName, at: $0.startedAt)
             }
     }
 
-    // Live (volatile) lines — the still-changing draft, shown lighter.
+    // Live words, plus one Listening or Translating line per stretch still being decided.
     private var liveItems: [TranscriptItem] {
+        if finalLinesOnly { return [] }
         var result: [TranscriptItem] = []
-        if !capture.youVolatile.isEmpty {
-            result.append(TranscriptItem(id: "live-you", speaker: .you, text: capture.youVolatile,
-                                         isLive: true, speakerName: capture.localUserName))
+        if !lines.youVolatile.isEmpty {
+            result.append(TranscriptItem(id: "live-you", speaker: .you, text: lines.youVolatile,
+                                         isLive: true, speakerName: lines.localUserName))
         }
-        if !capture.meetingVolatile.isEmpty {
-            result.append(TranscriptItem(id: "live-meeting", speaker: .meeting, text: capture.meetingVolatile,
-                                         isLive: true, speakerName: capture.meetingVolatileSpeaker))
+        if !lines.meetingVolatile.isEmpty {
+            result.append(TranscriptItem(id: "live-meeting", speaker: .meeting, text: lines.meetingVolatile,
+                                         isLive: true, speakerName: lines.meetingVolatileSpeaker))
         }
+        if !lines.youPeerVolatile.isEmpty {
+            result.append(TranscriptItem(id: "live-you-peer", speaker: .you, text: lines.youPeerVolatile,
+                                         isLive: true, speakerName: lines.youPeerName))
+        }
+        if !lines.meetingPeerVolatile.isEmpty {
+            result.append(TranscriptItem(id: "live-meeting-peer", speaker: .meeting, text: lines.meetingPeerVolatile,
+                                         isLive: true, speakerName: lines.meetingPeerName))
+        }
+        result.append(contentsOf: phaseItems(lines.youPhases, speaker: .you))
+        result.append(contentsOf: phaseItems(lines.meetingPhases, speaker: .meeting))
         return result
+    }
+
+    private var orderedItems: [TranscriptItem] {
+        (committedItems + liveItems).sorted { $0.at < $1.at }
     }
 
     var body: some View {
@@ -3507,14 +6381,7 @@ private struct TranscriptView: View {
                             .padding(.top, 60)
                     } else {
                         VStack(spacing: 14) {
-                            // `.equatable()` lets SwiftUI skip re-rendering (and
-                            // re-grouping) the whole committed transcript when
-                            // only the live draft changed.
-                            GroupedTranscript(items: committedItems)
-                                .equatable()
-                            if !liveItems.isEmpty {
-                                GroupedTranscript(items: liveItems)
-                            }
+                            GroupedTranscript(items: orderedItems)
                         }
                     }
                     Color.clear.frame(height: 1).id("bottom")
@@ -3523,14 +6390,26 @@ private struct TranscriptView: View {
             }
             .scrollContentBackground(.hidden)
             .contentMargins(.bottom, bottomInset, for: .scrollContent)
-            // Animate only when a new bubble lands; draft tokens scroll instantly
-            // (continuous animation on every token caused jank that grew with
-            // transcript length).
-            .onChange(of: capture.entries.count) { _, _ in scrollToBottom(proxy, animated: true) }
-            .onChange(of: capture.youVolatile) { _, _ in scrollToBottom(proxy, animated: false) }
-            .onChange(of: capture.meetingVolatile) { _, _ in scrollToBottom(proxy, animated: false) }
+            // A new bubble always follows. The draft follows too, but not on
+            // every token — that scroll was rebuilding the view each word.
+            .onChange(of: lines.entries.count) { _, _ in
+                scrollToBottom(proxy, animated: true)
+            }
+            .onChange(of: lines.youVolatile) { _, _ in followDraft(proxy) }
+            .onChange(of: lines.meetingVolatile) { _, _ in followDraft(proxy) }
+            .onChange(of: lines.youPeerVolatile) { _, _ in followDraft(proxy) }
+            .onChange(of: lines.meetingPeerVolatile) { _, _ in followDraft(proxy) }
+            .onChange(of: lines.youPhases) { _, _ in followDraft(proxy) }
+            .onChange(of: lines.meetingPhases) { _, _ in followDraft(proxy) }
         }
-        .background(TranscriptRenderProbe(revision: capture.transcriptRevision))
+        .background(TranscriptRenderProbe(revision: lines.transcriptRevision))
+    }
+
+    private func followDraft(_ proxy: ScrollViewProxy) {
+        let now = Date()
+        guard now.timeIntervalSince(lastDraftFollow) > 0.4 else { return }
+        lastDraftFollow = now
+        scrollToBottom(proxy, animated: false)
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
@@ -4101,8 +6980,9 @@ private struct NoteTasksPanel: View {
         }
         .frame(width: Self.width)
         .frame(maxHeight: .infinity)
-        // Content insets only; see `GlossaryPanel`.
-        .padding(.vertical, DetailPanel.top)
+        // Same top inset as the note title, which sits 4pt under the toolbar.
+        .padding(.top, 4)
+        .padding(.bottom, DetailPanel.top)
         .padding(.trailing, DetailPanel.trailing)
         .onExitCommand(perform: onClose)
         .onAppear { tasks = store.loadTasks(url) }
@@ -4114,19 +6994,18 @@ private struct NoteTasksPanel: View {
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Tasks")
-                    .font(.system(size: 13, weight: .semibold))
-                Text(subtitle)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Tasks")
+                .font(.system(size: 15, weight: .semibold))
+                .lineLimit(1)
+            Text(subtitle)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 12)
-        .padding(.bottom, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 10)
     }
 
     private var subtitle: String {
@@ -4262,6 +7141,8 @@ private struct SavedSessionView: View {
     /// When true (a just-promoted notes-only note), focus the notes editor on
     /// appear so the user can keep typing without clicking.
     var autofocusNotes: Bool = false
+    /// The note New Note just created. On leave, an untouched file is removed.
+    var blankNoteURL: Binding<URL?> = .constant(nil)
     /// Runs the enhance through the parent rather than calling `enhance()` here.
     var onEnhance: () -> Void = {}
     var onOpenTemplates: (Bool) -> Void = { _ in }
@@ -4274,8 +7155,13 @@ private struct SavedSessionView: View {
     var showsAsk: Bool = false
     /// Bumped by ⌘L to open and focus the ask bar.
     var askFocusRequest: Int = 0
+    /// Recording consent is up. The page blurs the same way an open chat thread does.
+    var consenting: Bool = false
     /// Called after a rename changes the file URL, so the parent can re-select it.
     var onRename: (URL) -> Void = { _ in }
+    /// Opens one meeting from the series summary.
+    var onOpenNote: (URL) -> Void = { _ in }
+    @Environment(\.colorScheme) private var scheme
     /// Reports glossary corrections detected during an enhance, for the panel.
     var onCandidates: ([GlossaryCandidate]) -> Void = { _ in }
     @State private var segments: [TranscriptSegment] = []
@@ -4287,6 +7173,12 @@ private struct SavedSessionView: View {
     @State private var editingTitle = false
     @State private var titleDraft = ""
     @State private var hoveringTasks = false
+    @AppStorage(SlackMCP.enabledKey) private var slackEnabled = false
+    @ObservedObject private var slackActivity = SlackCanvasActivity.shared
+    @State private var slackCanvasURL: String?
+    @State private var slackBusy = false
+    @State private var hoveringSlack = false
+    @State private var slackError: String?
     /// True while this note's chat thread is open, which soft-focuses the panes
     /// behind it the way the old floating Ask panel did.
     @State private var askThreadOpen = false
@@ -4295,6 +7187,10 @@ private struct SavedSessionView: View {
     /// Stop reloads the newly-written segments from disk.
     @State private var didAppendHere = false
     @State private var enhanceError: String?
+    /// The file whose transcript is already parsed. Notes open without it.
+    @State private var loadedTranscriptURL: URL?
+    @State private var eventInfo: CalendarNoteInfo?
+    @State private var peopleOpen = false
 
     /// A recording is in progress and it's appending into this session.
     private var isAppendingHere: Bool {
@@ -4306,61 +7202,51 @@ private struct SavedSessionView: View {
                                    isLive: false, speakerName: $0.speakerName) }
     }
 
-    /// Committed live entries while appending into this session.
-    private var liveCommitted: [TranscriptItem] {
-        capture.entries.map {
-            TranscriptItem(id: $0.id.uuidString, speaker: $0.speaker, text: $0.text,
-                           isLive: false, speakerName: $0.speakerName)
-        }
-    }
-
-    /// Still-changing draft (volatile) live lines while appending.
-    private var liveVolatile: [TranscriptItem] {
-        var result: [TranscriptItem] = []
-        if !capture.youVolatile.isEmpty {
-            result.append(TranscriptItem(id: "live-you", speaker: .you, text: capture.youVolatile,
-                                         isLive: true, speakerName: capture.localUserName))
-        }
-        if !capture.meetingVolatile.isEmpty {
-            result.append(TranscriptItem(id: "live-meeting", speaker: .meeting, text: capture.meetingVolatile,
-                                         isLive: true, speakerName: capture.meetingVolatileSpeaker))
-        }
-        return result
-    }
-
     var body: some View {
         Group {
             if pane == .notes {
-                // The editor gets the whole pane: tasks live in the docked column
-                // the header's chip opens, not in a strip below this.
-                RichTextEditor(markdown: $notes, autofocus: autofocusNotes,
-                               onEnhanceBlock: engine.isAvailable ? enhanceBlock : nil,
-                               bottomInset: showsAsk ? NoteAskBar.clearance : 0)
-                    .onChange(of: notes) { _, newValue in scheduleSave(newValue) }
+                if isSeriesNote {
+                    seriesBody
+                } else {
+                    // The editor gets the whole pane: tasks live in the docked column
+                    // the header's chip opens, not in a strip below this.
+                    RichTextEditor(markdown: $notes, autofocus: autofocusNotes,
+                                   onEnhanceBlock: engine.isAvailable ? enhanceBlock : nil,
+                                   bottomInset: showsAsk ? NoteAskBar.clearance : 0)
+                        .padding(.leading, 4)
+                        .onChange(of: notes) { _, newValue in scheduleSave(newValue) }
+                }
             } else {
                 transcript
             }
         }
-        .mask { paneFade }
-        // No room reserved for the ask field: shrinking the panes for it left a dead
-        // band across the foot of the note and sliced the last line in half. The panes
-        // run full height and the field floats over them, with the room it needs added
-        // to each pane's scrollable content instead.
+        // The header already sits above the text. Masking the scrolling note to
+        // fade that edge redrew the whole note on every scroll movement.
         .padding(.bottom, insetPanel ? DetailPanel.contentBottom : 0)
         // Pinned below the toolbar rather than inside it: as a toolbar item the
         // title shared a glass pill with its neighbour, and its width dragged the
         // centred Transcript/Notes switcher off centre.
         .safeAreaInset(edge: .top) { header }
-        // The note itself, title included, softens behind an open chat thread. Twice
-        // the old Ask panel's radius: that one sat on a card, this text sits directly
-        // on the note and needs the page pushed further back to read cleanly.
-        .blur(radius: showsAsk && askThreadOpen ? 14 : 0)
+        // The note itself, title included, softens behind an open chat thread and
+        // behind recording consent. Twice the old Ask panel's radius: the text sits
+        // directly on the note and needs the page pushed further back.
+        .blur(radius: (showsAsk && askThreadOpen) || consenting ? 14 : 0)
         .animation(.easeInOut(duration: 0.2), value: askThreadOpen)
+        .animation(.easeInOut(duration: 0.2), value: consenting)
         .overlay(alignment: .bottom) { askBar }
         .navigationTitle("")
         .detailPanelBackground(inset: insetPanel)
-        .onAppear { load(url) }
-        .onChange(of: url) { _, newURL in flushSave(); editingTitle = false; load(newURL) }
+        .onAppear { load(url); reloadEventInfo(url) }
+        .onChange(of: url) { _, newURL in
+            flushSave()
+            editingTitle = false
+            peopleOpen = false
+            load(newURL)
+            reloadEventInfo(newURL)
+        }
+        .onChange(of: pane) { _, newPane in
+            if newPane == .transcript { loadTranscript(url) }
+        }
         .onChange(of: enhanceTrigger) { _, _ in enhance() }
         .onChange(of: capture.isActive) { _, active in
             if active {
@@ -4374,7 +7260,23 @@ private struct SavedSessionView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .threadTasksDidChange)) { note in
             // The AI (or another view) changed this file's tasks — reload them.
-            if (note.object as? URL) == url { tasks = store.loadTasks(url) }
+            if (note.object as? URL) == url {
+                tasks = store.loadTasks(url)
+                if notes == loadedNotes {
+                    notes = store.loadNotes(url)
+                    loadedNotes = notes
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .threadSlackCanvasDidChange)) { note in
+            if (note.object as? URL) == url {
+                slackCanvasURL = store.slackCanvasURL(of: url)
+                if notes == loadedNotes {
+                    notes = store.loadNotes(url)
+                    loadedNotes = notes
+                    tasks = store.loadTasks(url)
+                }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .threadApplyCorrection)) { note in
             guard let req = note.object as? CorrectionRequest, req.url == url else { return }
@@ -4383,7 +7285,13 @@ private struct SavedSessionView: View {
         .onReceive(NotificationCenter.default.publisher(for: .threadFlushNotes)) { note in
             if note.object == nil || (note.object as? URL) == url { flushSave() }
         }
-        .onDisappear { flushSave() }
+        .onDisappear {
+            flushSave()
+            if blankNoteURL.wrappedValue == url {
+                store.discardIfUntouched(url)
+                blankNoteURL.wrappedValue = nil
+            }
+        }
     }
 
     /// This note's chat. Clipped and inset to the panel so the dim it draws stops at
@@ -4399,20 +7307,9 @@ private struct SavedSessionView: View {
         }
     }
 
-    /// Scrolling content dissolves at the header instead of being sliced by it: the
-    /// panes stop where the title block ends, and a hard edge there reads as a
-    /// half-cut line of text rather than as more to scroll to.
-    private var paneFade: some View {
-        VStack(spacing: 0) {
-            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                .frame(height: 20)
-            Color.black
-        }
-    }
-
     /// Note title, date, and (on the notes side) the enhance bar, pinned just below
-    /// the toolbar. Aligned to the 20pt margin the transcript and notes content
-    /// already use. Double-click to rename.
+    /// the toolbar. The 24pt leading margin matches the note and the transcript.
+    /// Double-click to rename.
     @ViewBuilder private var header: some View {
         VStack(alignment: .leading, spacing: 0) {
             if editingTitle {
@@ -4423,7 +7320,7 @@ private struct SavedSessionView: View {
                     .onSubmit(commitRename)
                     .onExitCommand { editingTitle = false }
             } else {
-                Text(url.deletingPathExtension().lastPathComponent)
+                Text(store.seriesDisplayName(of: url) ?? url.deletingPathExtension().lastPathComponent)
                     .font(.system(size: 15, weight: .semibold))
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -4431,25 +7328,57 @@ private struct SavedSessionView: View {
                     .onTapGesture(count: 2, perform: beginRename)
                     .help(url.deletingPathExtension().lastPathComponent)
             }
-            Text(store.createdAt(of: url).formatted(date: .abbreviated, time: .shortened))
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-            // Only on the notes side: on the transcript there is nothing to enhance.
+            HStack(spacing: 8) {
+                Text((eventInfo?.start ?? store.createdAt(of: url)).formatted(date: .abbreviated, time: .shortened))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                if let eventInfo, !eventInfo.people.isEmpty {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) { peopleOpen.toggle() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "person.2")
+                            Text("\(eventInfo.people.count)")
+                        }
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(peopleOpen ? "Hide people" : "Show people")
+                }
+            }
             if pane == .notes {
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 10) {
-                        EnhanceBar(templates: enhanceTemplates,
-                                   selectedID: $selectedEnhanceTemplateID,
-                                   name: enhanceTemplateName,
-                                   isEnhancing: isEnhancing,
-                                   isAvailable: engine.isAvailable,
-                                   unavailableReason: engine.unavailableReason,
-                                   onEnhance: onEnhance,
-                                   onOpenTemplates: onOpenTemplates)
-                        tasksChip
+                    // One row while the note is wide. When a tasks column takes the
+                    // room, the count drops onto its own line instead of wrapping
+                    // inside the pill.
+                    ViewThatFits(in: .horizontal) {
+                        noteMetaRow(includeTasks: true)
+                        VStack(alignment: .leading, spacing: 6) {
+                            noteMetaRow(includeTasks: false)
+                            if showFinishedChips, !isSeriesNote { tasksChip }
+                        }
+                    }
+                    if peopleOpen, let eventInfo, !eventInfo.people.isEmpty {
+                        CalendarChipFlow(spacing: 6) {
+                            ForEach(eventInfo.people, id: \.self) { name in
+                                Text(name)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Capsule().fill(Color.primary.opacity(0.08)))
+                            }
+                        }
                     }
                     if let enhanceError {
                         Text(enhanceError)
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color(nsColor: .systemRed))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let slackError {
+                        Text(slackError)
                             .font(.system(size: 11))
                             .foregroundStyle(Color(nsColor: .systemRed))
                             .fixedSize(horizontal: false, vertical: true)
@@ -4459,9 +7388,313 @@ private struct SavedSessionView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 20)
+        .padding(.leading, 24)
+        .padding(.trailing, 20)
         .padding(.top, 4)
         .padding(.bottom, 10)
+        .background(alignment: .top) {
+            // Same top edge as the card. A square here ran through the rounded
+            // corners and kept going above the panel. Dark uses the note's glass.
+            let shape = UnevenRoundedRectangle(topLeadingRadius: DetailPanel.radius,
+                                               bottomLeadingRadius: 0,
+                                               bottomTrailingRadius: 0,
+                                               topTrailingRadius: DetailPanel.radius,
+                                               style: .continuous)
+            Group {
+                if scheme == .dark {
+                    // Material only. The glass rim around this cover was the
+                    // line under the date. The card behind already has the glass.
+                    VisualEffectView(material: .sidebar)
+                        .clipShape(shape)
+                } else {
+                    shape.fill(SessionDetailView.panelFadeColor(scheme))
+                }
+            }
+            .padding(.horizontal, DetailPanel.leading)
+            .padding(.top, DetailPanel.top)
+            .ignoresSafeArea(edges: .top)
+            .allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottom) {
+            // Only the empty inset under the header. A longer wash sat on the
+            // first line, so the top of the note looked faded before it scrolled.
+            Group {
+                if scheme == .dark {
+                    VisualEffectView(material: .sidebar)
+                        .mask {
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .black, location: 0),
+                                    .init(color: .black.opacity(0.35), location: 0.4),
+                                    .init(color: .clear, location: 1)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        }
+                } else {
+                    LinearGradient(
+                        stops: [
+                            .init(color: SessionDetailView.panelFadeColor(scheme), location: 0),
+                            .init(color: SessionDetailView.panelFadeColor(scheme).opacity(0.35), location: 0.4),
+                            .init(color: SessionDetailView.panelFadeColor(scheme).opacity(0), location: 1)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+            }
+            .frame(height: 14)
+            .padding(.horizontal, DetailPanel.leading)
+            .offset(y: 14)
+            .allowsHitTesting(false)
+        }
+    }
+
+    private func reloadEventInfo(_ url: URL) {
+        eventInfo = store.eventInfo(of: url)
+    }
+
+    /// Slack and Tasks wait until this note is no longer being transcribed.
+    private var showFinishedChips: Bool { !isAppendingHere }
+
+    private var isSeriesNote: Bool { store.seriesDisplayName(of: url) != nil }
+
+    private var seriesSummaryText: String {
+        let prose = SeriesSummaryText.prose(notes)
+        if prose.isEmpty || SeriesSummaryText.looksLikeJSON(prose) {
+            return "Summarizing this series…"
+        }
+        return prose
+    }
+
+    /// The model summary, then each meeting in the series, in the recent-meetings shape.
+    private var seriesBody: some View {
+        let meetings = store.seriesMeetings(of: url)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Text(seriesSummaryText)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if !meetings.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Meetings")
+                            .font(.system(size: 13, weight: .semibold))
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(meetings.enumerated()), id: \.element.url) { index, meeting in
+                                if index > 0 {
+                                    Rectangle()
+                                        .fill(.primary.opacity(0.12))
+                                        .frame(height: 1)
+                                }
+                                Button {
+                                    onOpenNote(meeting.url)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                            Text(meeting.when.formatted(date: .abbreviated, time: .shortened))
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .lineLimit(1)
+                                            Spacer(minLength: 8)
+                                        }
+                                        if !meeting.line.isEmpty {
+                                            Text(meeting.line)
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.leading, 24)
+            .padding(.trailing, 20)
+            .padding(.top, 8)
+            .padding(.bottom, showsAsk ? NoteAskBar.clearance : 24)
+        }
+    }
+
+    /// Own pill on every note. The stroke sits outside the menu, which clips a label border.
+    private var folderChip: some View {
+        Menu {
+            ForEach(eventFolders, id: \.url) { dest in
+                Button(dest.title) { moveNote(to: dest.url) }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "folder.badge.plus")
+                    .font(.system(size: 13, weight: .regular))
+                    .symbolRenderingMode(.monochrome)
+                if let name = noteFolderName {
+                    Text(name)
+                        .lineLimit(1)
+                }
+            }
+            .font(.system(size: 13))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, noteFolderName == nil ? 0 : 12)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .buttonStyle(.plain)
+        .tint(.secondary)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: true, vertical: false)
+        .frame(minWidth: OutlineChip.height)
+        .frame(height: OutlineChip.height)
+        .overlay {
+            Capsule().strokeBorder(.primary.opacity(0.16), lineWidth: 1)
+        }
+        .disabled(eventFolders.isEmpty)
+        .help("Move to folder")
+    }
+
+    private var eventFolders: [(url: URL, title: String)] {
+        var result: [(url: URL, title: String)] = []
+        func walk(_ node: LibraryNode, title: String) {
+            if !store.sameFolder(node.url, url.deletingLastPathComponent()) {
+                result.append((node.url, title))
+            }
+            for child in node.folders {
+                walk(child, title: "\(title) / \(child.name)")
+            }
+        }
+        for group in store.groups {
+            if store.isInbox(group.folderURL) {
+                walk(group.node, title: "My Notes")
+            } else {
+                walk(group.node, title: group.name)
+            }
+        }
+        return result
+    }
+
+    /// Nil while the note sits in My Notes. A folder shows its name next to the icon.
+    private var noteFolderName: String? {
+        let parent = url.deletingLastPathComponent()
+        if store.isInbox(parent) { return nil }
+        return parent.lastPathComponent
+    }
+
+    private func moveNote(to folder: URL) {
+        guard let dest = store.move(url, to: folder) else { return }
+        onRename(dest)
+    }
+
+    /// Template, and — when there is room — the tasks count.
+    @ViewBuilder private func noteMetaRow(includeTasks: Bool) -> some View {
+        HStack(spacing: 8) {
+            folderChip
+            EnhanceBar(templates: enhanceTemplates,
+                       selectedID: $selectedEnhanceTemplateID,
+                       name: enhanceTemplateName,
+                       isEnhancing: isEnhancing,
+                       isAvailable: engine.isAvailable,
+                       unavailableReason: engine.unavailableReason,
+                       onEnhance: onEnhance,
+                       onOpenTemplates: onOpenTemplates)
+            if slackEnabled, showFinishedChips, !isSeriesNote {
+                slackPill
+            }
+            if includeTasks, showFinishedChips, !isSeriesNote {
+                tasksChip
+            }
+        }
+    }
+
+    /// Same capsule as the template pill. Create pushes once; Open returns to that canvas.
+    private var slackPill: some View {
+        let busy = slackActivity.phase != .idle
+        return Button(action: pushSlackCanvas) {
+            HStack(spacing: 5) {
+                Image("Slack")
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: 13, height: 13)
+                if busy {
+                    Text(slackActivity.label)
+                        .font(.system(size: 13))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: true)
+                    PillSpinner()
+                }
+            }
+            .padding(.horizontal, busy ? 12 : 0)
+            .frame(minWidth: OutlineChip.height)
+            .frame(height: OutlineChip.height)
+            .overlay {
+                Capsule().strokeBorder(.primary.opacity(0.16), lineWidth: 1)
+            }
+            .background {
+                if hoveringSlack { Capsule().fill(Color.primary.opacity(0.06)) }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(slackBusy || slackActivity.phase != .idle)
+        .onHover { hoveringSlack = $0 }
+        .accessibilityLabel(slackCanvasURL == nil ? "Create Slack canvas" : "Open Slack canvas")
+        .help(slackCanvasURL == nil
+              ? "Create a Slack canvas from this note and transcript"
+              : "Open the Slack canvas")
+    }
+
+    /// Create pushes once and can notify. Open updates the canvas when the note
+    /// changed, or makes a new one if Slack no longer has it, then opens it.
+    private func pushSlackCanvas() {
+        guard !slackBusy else { return }
+        slackBusy = true
+        slackError = nil
+        let title = url.deletingPathExtension().lastPathComponent
+        let note = notes
+        let taskItems = tasks
+        let transcript = store.rawTranscript(of: url)
+        let fileURL = url
+        let existingURL = slackCanvasURL.flatMap { URL(string: $0) }
+        let existingID = store.slackCanvasID(of: url)
+        let storedHash = store.slackCanvasHash(of: url)
+        Task {
+            defer { SlackCanvasActivity.shared.set(.idle) }
+            do {
+                if let existingURL, let existingID {
+                    let opened = try await SlackCanvasPush.prepareOpen(
+                        id: existingID, url: existingURL, title: title,
+                        notes: note, transcript: transcript, tasks: taskItems, storedHash: storedHash)
+                    store.setSlackCanvas(id: opened.id, url: opened.url.absoluteString,
+                                         hash: opened.hash, on: fileURL)
+                    slackCanvasURL = opened.url.absoluteString
+                    let wrote = opened.id != existingID || opened.hash != storedHash
+                    if wrote {
+                        try await SlackCanvasPush.notifyCanvas(
+                            title: title, url: opened.url, updated: opened.id == existingID)
+                    }
+                    NSWorkspace.shared.open(opened.url)
+                } else {
+                    SlackCanvasActivity.shared.set(.creating)
+                    let created = try await SlackCanvasPush.create(
+                        title: title, notes: note, transcript: transcript, tasks: taskItems)
+                    let hash = SlackCanvasPush.contentHash(title: title, notes: note, transcript: transcript, tasks: taskItems)
+                    store.setSlackCanvas(id: created.id, url: created.url.absoluteString,
+                                         hash: hash, on: fileURL)
+                    slackCanvasURL = created.url.absoluteString
+                    try await SlackCanvasPush.notifyCanvas(title: title, url: created.url, updated: false)
+                }
+            } catch {
+                slackError = error.localizedDescription
+            }
+            slackBusy = false
+        }
     }
 
     /// Opens or closes the tasks column. The count is what's still outstanding, so
@@ -4474,13 +7707,15 @@ private struct SavedSessionView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Text(tasksChipLabel)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 13))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: true)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 7)
+            .modifier(OutlineChip())
             .background {
-                Capsule().fill(Color.primary.opacity(
-                    tasksOpen ? 0.14 : (hoveringTasks ? 0.11 : 0.07)))
+                if tasksOpen || hoveringTasks {
+                    Capsule().fill(Color.primary.opacity(tasksOpen ? 0.1 : 0.06))
+                }
             }
             .contentShape(Capsule())
         }
@@ -4524,7 +7759,8 @@ private struct SavedSessionView: View {
         enhanceError = nil
         // Clean the stored transcript with already-learned terms and refresh the
         // displayed segments, so both the transcript pane and the summary read right.
-        if store.applyTextTransform({ glossary.correct($0) }, to: url) {
+        let extras = store.extraLanguages(of: url)
+        if store.applyTextTransform({ glossary.correctMeeting($0, extraLanguageIDs: extras) }, to: url) {
             reloadTranscript()
         }
         let anchors = Self.anchors(notes: notes, tasks: tasks)
@@ -4538,8 +7774,9 @@ private struct SavedSessionView: View {
             .map { "\($0.speaker.rawValue): \($0.text)" }
             .joined(separator: "\n")
         let candidates = glossary.detectCandidates(notes: anchors,
-                                                   transcript: glossary.correct(fullRaw),
-                                                   noteURL: url)
+                                                   transcript: glossary.correctMeeting(fullRaw, extraLanguageIDs: extras),
+                                                   noteURL: url,
+                                                   extraLanguageIDs: extras)
         let target = url
         saveTask?.cancel()
         Task { @MainActor in
@@ -4567,7 +7804,7 @@ private struct SavedSessionView: View {
             }
             // Cached summaries for older segments + raw latest. `engine.enhance`
             // condenses internally if the latest recording is very long.
-            let transcript = glossary.correct(Self.enhanceEvidence(segs))
+            let transcript = glossary.correctMeeting(Self.enhanceEvidence(segs), extraLanguageIDs: extras)
             // Stream the model output straight into the editor so the notes fill
             // in live. `scheduleSave` is suppressed while enhancing, so these
             // partial writes never touch disk.
@@ -4628,9 +7865,10 @@ private struct SavedSessionView: View {
             }
             pending = Self.spokenNow(capture)
         }
-        let transcript = glossary.correct(
+        let transcript = glossary.correctMeeting(
             parts.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                .joined(separator: "\n\n")
+                .joined(separator: "\n\n"),
+            extraLanguageIDs: store.extraLanguages(of: url)
         )
         return AskEngine.NoteEvidence(
             title: url.deletingPathExtension().lastPathComponent,
@@ -4649,6 +7887,18 @@ private struct SavedSessionView: View {
         }
         if !capture.meetingVolatile.isEmpty {
             lines.append("\(capture.meetingVolatileSpeaker ?? "Meeting"): \(capture.meetingVolatile)")
+        }
+        if !capture.youPeerVolatile.isEmpty {
+            lines.append("\(capture.youPeerName ?? "Extra"): \(capture.youPeerVolatile)")
+        }
+        if !capture.meetingPeerVolatile.isEmpty {
+            lines.append("\(capture.meetingPeerName ?? "Extra"): \(capture.meetingPeerVolatile)")
+        }
+        for phase in capture.youPhases {
+            lines.append("\(phase.speakerName ?? capture.localUserName ?? "You"): \(phase.title)")
+        }
+        for phase in capture.meetingPhases {
+            lines.append("\(phase.speakerName ?? "Meeting"): \(phase.title)")
         }
         return lines.joined(separator: "\n")
     }
@@ -4671,9 +7921,10 @@ private struct SavedSessionView: View {
                 parts.append("Latest recording (in progress):\n" + live)
             }
         }
-        let evidence = glossary.correct(
+        let evidence = glossary.correctMeeting(
             parts.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                .joined(separator: "\n\n")
+                .joined(separator: "\n\n"),
+            extraLanguageIDs: store.extraLanguages(of: url)
         )
         let result = await engine.enhanceBlock(block, transcript: evidence) { partial in
             onPartial(partial)
@@ -4761,49 +8012,50 @@ private struct SavedSessionView: View {
                                     SegmentDivider(start: capture.startedAt ?? Date(),
                                                    end: nil, live: true)
                                 }
-                                GroupedTranscript(items: liveCommitted).equatable()
-                                if !liveVolatile.isEmpty {
-                                    GroupedTranscript(items: liveVolatile)
-                                }
+                                AppendingLiveTranscript(lines: capture.lines, proxy: proxy)
                             }
                             Color.clear.frame(height: 1).id("bottom")
                         }
                         .padding(20)
+                        .padding(.leading, 4)
                     }
                     .scrollContentBackground(.hidden)
                     // Lets the last bubble be scrolled clear of the floating ask
                     // field while the transcript still runs to the pane's edge.
                     .contentMargins(.bottom, showsAsk ? NoteAskBar.clearance : 0,
                                     for: .scrollContent)
-                    .onChange(of: capture.entries.count) { _, _ in
-                        if isAppendingHere {
-                            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
-                        }
-                    }
-                    .onChange(of: capture.youVolatile) { _, _ in
-                        if isAppendingHere { proxy.scrollTo("bottom", anchor: .bottom) }
-                    }
-                    .onChange(of: capture.meetingVolatile) { _, _ in
-                        if isAppendingHere { proxy.scrollTo("bottom", anchor: .bottom) }
-                    }
                 }
             }
         }
     }
 
     private func load(_ url: URL) {
+        let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        let parts = SessionStore.components(of: text)
+        notes = parts.notes
+        loadedNotes = notes
+        tasks = SessionStore.parseTasks(parts.tasks)
+        slackCanvasURL = store.slackCanvasURL(of: url)
+        segments = []
+        lines = []
+        loadedTranscriptURL = nil
+        if pane == .transcript { loadTranscript(url) }
+    }
+
+    /// The transcript is the slow part of opening a note, and a click lands on
+    /// Notes, so it waits until that pane is actually shown.
+    private func loadTranscript(_ url: URL) {
+        guard loadedTranscriptURL != url else { return }
         segments = store.loadSegments(url)
         lines = segments.flatMap { $0.lines }
-        notes = store.loadNotes(url)
-        loadedNotes = notes
-        tasks = store.loadTasks(url)
+        loadedTranscriptURL = url
     }
 
     /// Reloads only the transcript segments (used after an append finishes) so the
     /// notes editor / tasks aren't disturbed.
     private func reloadTranscript() {
-        segments = store.loadSegments(url)
-        lines = segments.flatMap { $0.lines }
+        loadedTranscriptURL = nil
+        loadTranscript(url)
     }
 
     /// Debounced write so we don't hit disk on every keystroke.
@@ -4833,12 +8085,21 @@ private struct SavedSessionView: View {
 
 // MARK: - Shared components
 
+private func phaseItems(_ phases: [LivePhase], speaker: Speaker) -> [TranscriptItem] {
+    phases.map {
+        TranscriptItem(id: "phase-\(speaker.rawValue)-\($0.id)", speaker: speaker, text: $0.title,
+                       isLive: true, speakerName: $0.speakerName, at: $0.at)
+    }
+}
+
 private struct TranscriptItem: Identifiable {
     let id: String
     let speaker: Speaker
     let text: String
     let isLive: Bool
     var speakerName: String? = nil
+    /// Spoken time, so a line still translating sits where it was said.
+    var at: Date = .distantFuture
 }
 
 /// A subtle centered separator between transcript segments, showing the
@@ -4867,6 +8128,73 @@ private struct SegmentDivider: View {
             Rectangle().fill(.secondary.opacity(0.25)).frame(height: 1)
         }
         .padding(.vertical, 4)
+    }
+}
+
+/// The in-progress lines of an append, drawn on their own so a new word updates
+/// this tail and not the saved note around it.
+private struct AppendingLiveTranscript: View {
+    @ObservedObject var lines: LiveLines
+    var proxy: ScrollViewProxy
+    @State private var lastDraftFollow = Date.distantPast
+    @AppStorage(AppSettings.transcriptFinalOnlyKey) private var finalLinesOnly = false
+
+    private var committed: [TranscriptItem] {
+        lines.entries.map {
+            TranscriptItem(id: $0.id.uuidString, speaker: $0.speaker, text: $0.text,
+                           isLive: false, speakerName: $0.speakerName, at: $0.startedAt)
+        }
+    }
+
+    private var draft: [TranscriptItem] {
+        if finalLinesOnly { return [] }
+        var result: [TranscriptItem] = []
+        if !lines.youVolatile.isEmpty {
+            result.append(TranscriptItem(id: "live-you", speaker: .you, text: lines.youVolatile,
+                                         isLive: true, speakerName: lines.localUserName))
+        }
+        if !lines.meetingVolatile.isEmpty {
+            result.append(TranscriptItem(id: "live-meeting", speaker: .meeting, text: lines.meetingVolatile,
+                                         isLive: true, speakerName: lines.meetingVolatileSpeaker))
+        }
+        if !lines.youPeerVolatile.isEmpty {
+            result.append(TranscriptItem(id: "live-you-peer", speaker: .you, text: lines.youPeerVolatile,
+                                         isLive: true, speakerName: lines.youPeerName))
+        }
+        if !lines.meetingPeerVolatile.isEmpty {
+            result.append(TranscriptItem(id: "live-meeting-peer", speaker: .meeting, text: lines.meetingPeerVolatile,
+                                         isLive: true, speakerName: lines.meetingPeerName))
+        }
+        result.append(contentsOf: phaseItems(lines.youPhases, speaker: .you))
+        result.append(contentsOf: phaseItems(lines.meetingPhases, speaker: .meeting))
+        return result
+    }
+
+    private var items: [TranscriptItem] {
+        (committed + draft).sorted { $0.at < $1.at }
+    }
+
+    var body: some View {
+        GroupedTranscript(items: items)
+        Color.clear.frame(width: 0, height: 0)
+            .onChange(of: lines.entries.count) { _, _ in
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+            }
+            .onChange(of: lines.youVolatile) { _, _ in followDraft() }
+            .onChange(of: lines.meetingVolatile) { _, _ in followDraft() }
+            .onChange(of: lines.youPeerVolatile) { _, _ in followDraft() }
+            .onChange(of: lines.meetingPeerVolatile) { _, _ in followDraft() }
+            .onChange(of: lines.youPhases) { _, _ in followDraft() }
+            .onChange(of: lines.meetingPhases) { _, _ in followDraft() }
+    }
+
+    private func followDraft() {
+        let now = Date()
+        guard now.timeIntervalSince(lastDraftFollow) > 0.4 else { return }
+        lastDraftFollow = now
+        proxy.scrollTo("bottom", anchor: .bottom)
     }
 }
 
@@ -5002,4 +8330,5 @@ private struct EmptyState: View {
         .environmentObject(SessionStore())
         .environmentObject(AudioCaptureController())
         .environmentObject(AskEngine())
+        .environmentObject(MeetingDetector())
 }
