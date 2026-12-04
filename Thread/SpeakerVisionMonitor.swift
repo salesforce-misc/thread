@@ -383,6 +383,9 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
         var labels: [(name: String, rect: CGRect)] = []
         var matched: MeetingApp?
         var localName: String?
+        var matchedBundle = ""
+        var matchedPID: pid_t = 0
+        var matchedWindow: AXUIElement?
 
         hostLoop: for bundleID in meetingHostBundleIDs {
             guard let running = NSRunningApplication
@@ -397,14 +400,23 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
             }
             for provider in providers {
                 var areas: [AXUIElement] = []
+                var hostWindow: AXUIElement?
                 for window in windows {
+                    let before = areas.count
                     Self.collectWebAreas(window, provider: provider,
                                          bundleID: bundleID, into: &areas)
+                    if areas.count > before { hostWindow = window }
                 }
                 guard !areas.isEmpty else { continue }
                 matched = provider
+                matchedBundle = bundleID
+                matchedPID = running.processIdentifier
+                matchedWindow = hostWindow
+                let browserTeams = provider == .microsoftTeams
+                    && !provider.nativeBundleIDs.contains(bundleID)
                 for area in areas {
                     Self.collectMarkersAndLabels(area, provider: provider,
+                                                 classMarkers: !browserTeams,
                                                  markers: &markers, labels: &labels,
                                                  localName: &localName)
                 }
@@ -423,7 +435,16 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
         }
 
         var names: [String] = []
-        for marker in markers {
+        let browserTeams = provider == .microsoftTeams
+            && !provider.nativeBundleIDs.contains(matchedBundle)
+        if browserTeams,
+           let window = matchedWindow,
+           let windowFrame = Self.frame(window),
+           let spoken = Self.teamsBrowserSpeaker(
+            labels: labels, localName: localName, window: windowFrame, pid: matchedPID) {
+            names = [spoken]
+        }
+        for marker in markers where !browserTeams {
             let name: String?
             switch provider.speakerMatch {
             case .nearestCorner:
@@ -739,6 +760,98 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
         return green > 130 && green > red + 40 && green > blue + 20 && red < 190
     }
 
+    /// Teams in a browser lights a purple border around the person talking.
+    /// The Teams app keeps its own class markers and does not use this.
+    private static func teamsBrowserSpeaker(
+        labels: [(name: String, rect: CGRect)], localName: String?,
+        window: CGRect, pid: pid_t
+    ) -> String? {
+        guard let windowID = windowID(pid: pid, matching: window),
+              let image = captureZoomWindow(windowID),
+              image.width > 0, window.width > 0 else { return nil }
+        let scale = CGFloat(image.width) / window.width
+        var scores: [(name: String, purple: Int)] = []
+        for label in labels {
+            if let localName, label.name.caseInsensitiveCompare(localName) == .orderedSame { continue }
+            let tile = tileFrame(around: label.rect)
+            let count = purpleBorderCount(image, tile: tile, window: window, scale: scale)
+            scores.append((label.name, count))
+        }
+        scores.sort { $0.purple > $1.purple }
+        guard let best = scores.first, best.purple >= 12 else { return nil }
+        let runner = scores.dropFirst().first?.purple ?? 0
+        guard best.purple > runner * 2 else { return nil }
+        return best.name
+    }
+
+    /// The name sits at the bottom of a gallery tile. A text-sized label is
+    /// grown upward into that tile. A box that is already the tile is kept.
+    private static func tileFrame(around name: CGRect) -> CGRect {
+        if name.width > 64, name.height > 64 { return name.insetBy(dx: -6, dy: -6) }
+        let side = max(name.width * 2.6, 92)
+        let height = side * 1.15
+        return CGRect(x: name.midX - side / 2, y: name.maxY - height + 6,
+                      width: side, height: height)
+    }
+
+    private static func windowID(pid: pid_t, matching frame: CGRect) -> CGWindowID? {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        var best: CGWindowID?
+        var bestDelta = CGFloat.greatestFiniteMagnitude
+        for window in info {
+            guard let owner = window[kCGWindowOwnerPID as String] as? Int32, owner == pid else { continue }
+            guard let raw = window[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: raw),
+                  bounds.width > 200, bounds.height > 200 else { continue }
+            let delta = abs(bounds.width - frame.width) + abs(bounds.height - frame.height)
+            guard delta < bestDelta, let number = window[kCGWindowNumber as String] as? UInt32 else { continue }
+            bestDelta = delta
+            best = number
+        }
+        return bestDelta < 120 ? best : nil
+    }
+
+    private static func purpleBorderCount(_ image: CGImage, tile: CGRect, window: CGRect, scale: CGFloat) -> Int {
+        guard let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data) else { return 0 }
+        let width = image.width
+        let height = image.height
+        let rowBytes = image.bytesPerRow
+        let channels = max(image.bitsPerPixel / 8, 4)
+        let left = Int(((tile.minX - window.minX) * scale).rounded()) - 4
+        let top = Int(((tile.minY - window.minY) * scale).rounded()) - 4
+        let right = Int(((tile.maxX - window.minX) * scale).rounded()) + 4
+        let bottom = Int(((tile.maxY - window.minY) * scale).rounded()) + 4
+        guard right - left > 16, bottom - top > 16 else { return 0 }
+        var purple = 0
+        let steps = 28
+        for step in 0..<steps {
+            let x = left + (right - left) * step / max(steps - 1, 1)
+            let y = top + (bottom - top) * step / max(steps - 1, 1)
+            for inset in 0..<6 {
+                if isTeamsPurple(bytes, x: x, y: top + inset, width: width, height: height, rowBytes: rowBytes, channels: channels) { purple += 1 }
+                if isTeamsPurple(bytes, x: x, y: bottom - inset, width: width, height: height, rowBytes: rowBytes, channels: channels) { purple += 1 }
+                if isTeamsPurple(bytes, x: left + inset, y: y, width: width, height: height, rowBytes: rowBytes, channels: channels) { purple += 1 }
+                if isTeamsPurple(bytes, x: right - inset, y: y, width: width, height: height, rowBytes: rowBytes, channels: channels) { purple += 1 }
+            }
+        }
+        return purple
+    }
+
+    /// Teams' speaking outline is purple, or a lighter lilac, on the tile edge.
+    private static func isTeamsPurple(_ bytes: UnsafePointer<UInt8>, x: Int, y: Int,
+                                     width: Int, height: Int, rowBytes: Int, channels: Int) -> Bool {
+        guard x >= 0, y >= 0, x < width, y < height else { return false }
+        let pixel = bytes + y * rowBytes + x * channels
+        let blue = Int(pixel[0])
+        let green = Int(pixel[1])
+        let red = Int(pixel[2])
+        let solid = blue > 150 && blue > green + 28 && blue > red + 12 && red > 70 && green < 210
+        let lilac = blue > 185 && red > 145 && green > 130 && blue > green + 8 && blue >= red
+        return solid || lilac
+    }
+
     // MARK: - Meeting DOM traversal
 
     /// Whether one of `signatures` appears in a class list near the top of this
@@ -793,6 +906,7 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
     /// rectangles and participant name-label rectangles.
     private static func collectMarkersAndLabels(
         _ root: AXUIElement, provider: MeetingApp,
+        classMarkers: Bool = true,
         markers: inout [CGRect], labels: inout [(name: String, rect: CGRect)],
         localName: inout String?
     ) {
@@ -805,8 +919,8 @@ final class SpeakerVisionMonitor: @unchecked Sendable {
 
             if let classList = axString(element, "AXDOMClassList") {
                 let tokens = Set(classList.split(separator: " ").map(String.init))
-                let speakingHere = !tokens.isDisjoint(with: speaking)
-                    || (provider == .zoom && Self.zoomSpeakingToken(tokens))
+                let speakingHere = classMarkers && (!tokens.isDisjoint(with: speaking)
+                    || (provider == .zoom && Self.zoomSpeakingToken(tokens)))
                 if speakingHere, let rect = frame(element), rect.width > 0 {
                     markers.append(rect)
                     // The name is drawn on the tile, often just outside the

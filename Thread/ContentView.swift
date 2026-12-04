@@ -2202,10 +2202,14 @@ private struct HomeIntroPage: View {
             ]
         case .release:
             return [
+                Row(symbol: "person.wave.2",
+                    title: "Teams in the browser",
+                    detail: "The person whose tile lights up is named on the transcript. Chrome, Edge, Brave, and Arc. The Teams app is unchanged.",
+                    heading: "1.0.23"),
                 Row(symbol: "app.badge",
                     title: "Badge",
                     detail: "Meeting Starting, Meeting Detected, and Meeting ended use a badge at the top right of the main display. This is the default. The notch is still in Settings → Appearance → Notification.",
-                    heading: "1.0.22"),
+                    heading: "Previous · 1.0.22"),
                 Row(symbol: "bell",
                     title: "The alert",
                     detail: "One line: the meeting icon, the title, the action, and a close button. Join and Take notes open the consent card. I’ve notified everyone — Start begins the transcription. End & summarize stops the recording and writes the summary."),
