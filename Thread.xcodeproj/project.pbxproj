@@ -33,6 +33,7 @@
 		C6B69A2EF6C6C552D5287B54 /* MeetingTranscriber.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C418A9FC699A0E64C87E868 /* MeetingTranscriber.swift */; };
 		CAD8B3525814ACDEC185A371 /* THIRD-PARTY-NOTICES.md in Resources */ = {isa = PBXBuildFile; fileRef = DB754C2DAFC6BD76B3EC0D40 /* THIRD-PARTY-NOTICES.md */; };
 		D1592D65FD2F4C754E5539A1 /* Search.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9EFF1428E6521EC06E64C86 /* Search.swift */; };
+		D44F35C44E65E6F656DAED68 /* OnboardingFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74F80A037670DF35EEEAB21F /* OnboardingFlow.swift */; };
 		D759466EDA2C0123158548FD /* AppleCalendar.swift in Sources */ = {isa = PBXBuildFile; fileRef = C89776C993B4881F540AEA4C /* AppleCalendar.swift */; };
 		DB7A835AD26F17E1BAE34E07 /* ThreadSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C828327DA70685F24D2CF22 /* ThreadSettings.swift */; };
 		DCA92C9E450F9BD81D0488AD /* BadgeNotification.swift in Sources */ = {isa = PBXBuildFile; fileRef = B568BE0CE50058A01D8D7E17 /* BadgeNotification.swift */; };
@@ -58,6 +59,7 @@
 		65AC188C6E6B0F02E2C8970A /* MeetMuteBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetMuteBridge.swift; sourceTree = "<group>"; };
 		6C3EF744137E5940F8F4B66C /* Glossary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Glossary.swift; sourceTree = "<group>"; };
 		6C828327DA70685F24D2CF22 /* ThreadSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadSettings.swift; sourceTree = "<group>"; };
+		74F80A037670DF35EEEAB21F /* OnboardingFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingFlow.swift; sourceTree = "<group>"; };
 		7AF452E7A165A7C2D07881CA /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		81EB698915688499ECA3F879 /* DictationNotch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictationNotch.swift; sourceTree = "<group>"; };
 		8232788B0E9311D2FCE12EDB /* Thread.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Thread.entitlements; sourceTree = "<group>"; };
@@ -120,6 +122,7 @@
 				09318E1EF0B533DE813A4348 /* Notch.swift */,
 				F61C6848AD82A7236AE7DA7B /* NotesChecklistWriter.swift */,
 				A9A26383C34462B53DED7766 /* NotesSync.swift */,
+				74F80A037670DF35EEEAB21F /* OnboardingFlow.swift */,
 				E741243A58F98CAA9FBA76C3 /* OpenAIChat.swift */,
 				AF1FA54C43F2BCFD88B9B212 /* OpenAITranscription.swift */,
 				51307C330BFB633E0532705D /* RichTextNotes.swift */,
@@ -251,6 +254,7 @@
 				957EA31F1AE6828C9CE4F9B8 /* Notch.swift in Sources */,
 				45F812C07E91354915A941C8 /* NotesChecklistWriter.swift in Sources */,
 				EFFDCE5552736E1682C6731D /* NotesSync.swift in Sources */,
+				D44F35C44E65E6F656DAED68 /* OnboardingFlow.swift in Sources */,
 				E43BF9AB58B34334A3D551B7 /* OpenAIChat.swift in Sources */,
 				34EFF290E7DE90D03C304A6D /* OpenAITranscription.swift in Sources */,
 				E831CCA1462E03E0E3FAAB9F /* RichTextNotes.swift in Sources */,

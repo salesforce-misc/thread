@@ -52,7 +52,8 @@ struct ContentView: View {
     /// this changes, so moving between notes does not.
     @State private var selectionKind: NoteNavigation.Kind = .home
     private var selection: SidebarItem? { nav.item }
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var columnVisibility: NavigationSplitViewVisibility =
+        UserDefaults.standard.bool(forKey: "thread.hasSeenOnboarding") ? .all : .detailOnly
     @State private var pane: SessionPane = .transcript
     /// AI (sparkles) prompt panel floating over the detail area.
     @State private var showAI = false
@@ -99,6 +100,9 @@ struct ContentView: View {
     /// The note just created by typing into a blank compose view — used to
     /// autofocus its editor after it promotes into a saved note.
     @State private var justPromotedURL: URL?
+    /// The note opened at the end of first-run setup. The prompt stays on it
+    /// until Done, including if they leave and come back.
+    @State private var practiceNoteURL: URL?
     /// A note created by New Note before any typing. Left empty, it is removed.
     @State private var blankNoteURL: URL?
     /// True when the Setup surface is open. It replaces the detail area with an
@@ -828,29 +832,36 @@ struct ContentView: View {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.02"
     }
 
-    /// Onboarding the first time the app is opened. Finishing it reveals the
-    /// release page for this version, once. Later versions show that page again.
-    private var homeCover: HomeIntroPage.Kind? {
-        if !hasSeenOnboarding { return .onboarding }
-        if lastSeenRelease != appVersion { return .release }
-        return nil
+    private func dismissReleaseNotes() {
+        lastSeenRelease = appVersion
     }
 
-    private func dismissHomeCover() {
-        if !hasSeenOnboarding {
-            hasSeenOnboarding = true
-        } else {
-            lastSeenRelease = appVersion
-        }
+    /// Creates the practice note and opens it. Onboarding counts as finished
+    /// only after that note exists, so a failed save leaves the last step up.
+    private func openOnboardingNote() {
+        showTasks = false
+        tasksReturnSelection = nil
+        showSetup = false
+        capture.newSession()
+        guard let url = store.createEmptyNote() else { return }
+        hasSeenOnboarding = true
+        blankNoteURL = url
+        justPromotedURL = url
+        practiceNoteURL = url
+        pane = .notes
+        composingNew = false
+        nav.item = .session(url)
     }
 
     /// Home. The greeting and the five-session list stay put; the paragraph
     /// under the name is a separate summary of those five lines. A first-run
-    /// or release page replaces that until it is finished.
+    /// setup, then the release page, replaces that until each is finished.
     @ViewBuilder private var homeDetail: some View {
-        if let cover = homeCover {
-            HomeIntroPage(kind: cover, version: appVersion, name: greetingName,
-                          onDone: dismissHomeCover)
+        if !hasSeenOnboarding {
+            OnboardingFlow(name: greetingName, onOpenNote: openOnboardingNote)
+                .task { columnVisibility = .detailOnly }
+        } else if lastSeenRelease != appVersion {
+            HomeIntroPage(version: appVersion, onDone: dismissReleaseNotes)
         } else {
             homeLibrary
         }
@@ -1461,6 +1472,8 @@ struct ContentView: View {
                              isEnhancing: $isEnhancing,
                              autofocusNotes: justPromotedURL == url,
                              blankNoteURL: $blankNoteURL,
+                             practice: practiceNoteURL == url,
+                             onPracticeDone: { practiceNoteURL = nil },
                              onEnhance: triggerEnhance,
                              onOpenTemplates: { creatingNew in openTemplates(creatingNew: creatingNew) },
                              tasksOpen: showNoteTasks,
@@ -2074,14 +2087,9 @@ private struct RemoveSidebarToggle: ViewModifier {
     }
 }
 
-/// Replaces Home until it is finished. Onboarding the first launch, then one
-/// page per app version.
+/// What's New. Shown once per version, after first-run setup is finished.
 private struct HomeIntroPage: View {
-    enum Kind { case onboarding, release }
-
-    let kind: Kind
     let version: String
-    let name: String
     let onDone: () -> Void
 
     private static let releases = URL(string: "https://github.com/salesforce-misc/thread/releases")!
@@ -2129,14 +2137,12 @@ private struct HomeIntroPage: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                        if kind == .release {
-                            Button("All releases") {
-                                NSWorkspace.shared.open(Self.releases)
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
+                        Button("All releases") {
+                            NSWorkspace.shared.open(Self.releases)
                         }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
                     }
                     .padding(.leading, 32)
                     .padding(.trailing, 20)
@@ -2156,56 +2162,23 @@ private struct HomeIntroPage: View {
         .navigationTitle("")
     }
 
-    private var title: String {
-        switch kind {
-        case .onboarding: return "Hi \(name),"
-        case .release: return "What's new"
-        }
-    }
+    private var title: String { "What's new" }
 
-    private var intro: String {
-        switch kind {
-        case .onboarding:
-            return "Thread is a desktop meeting notepad. It keeps the transcript and the note on this Mac. Speaker names come from Google Meet in Chrome, from Zoom in Chrome or the Zoom app, and from Teams in Chrome or the Teams app."
-        case .release:
-            return "Version \(version)."
-        }
-    }
+    private var intro: String { "Version \(version)." }
 
     private var rows: [Row] {
-        switch kind {
-        case .onboarding:
-            return [
-                Row(symbol: "globe",
-                    title: "Chrome",
-                    detail: "For speaker names and Meeting Detected. View → Developer → Allow JavaScript from Apple Events."),
-                Row(symbol: "mic",
-                    title: "Microphone",
-                    detail: "Your side of the conversation. System Settings → Privacy & Security → Microphone."),
-                Row(symbol: "text.bubble",
-                    title: "Speech Recognition",
-                    detail: "Turns the audio into words. Same Privacy & Security pane."),
-                Row(symbol: "display",
-                    title: "Screen Recording",
-                    detail: "Meeting audio from the call. Privacy & Security → Screen & System Audio Recording. A rebuilt Thread Dev needs this turned on again."),
-                Row(symbol: "rectangle.tophalf.filled",
-                    title: "The notch",
-                    detail: "Shows while Thread is running and the note window is not the one in front. Meeting Detected appears there."),
-                Row(symbol: "gearshape",
-                    title: "Settings",
-                    detail: "Theme, including light mode, and Bring Your Own Keys.",
-                    actionTitle: "Open Settings",
-                    action: openSettings),
-                Row(symbol: "note.text",
-                    title: "Apple Notes",
-                    detail: "Optional. A copy of each note can go to Apple Notes. The note in Thread stays the one you edit. Settings → Integration.")
-            ]
-        case .release:
-            return [
+        [
+                Row(symbol: "sparkles",
+                    title: "Setup",
+                    detail: "The first time Thread opens, it asks for access, how alerts look, the language, and dictation. Calendar connects to Apple Calendar. Slack stays optional.",
+                    heading: "1.0.24"),
+                Row(symbol: "arrow.right.circle",
+                    title: "Install",
+                    detail: "The download window shows where to drag Thread into Applications."),
                 Row(symbol: "person.wave.2",
                     title: "Teams in the browser",
                     detail: "The person whose tile lights up is named on the transcript. Chrome, Edge, Brave, and Arc. The Teams app is unchanged.",
-                    heading: "1.0.23"),
+                    heading: "Previous · 1.0.23"),
                 Row(symbol: "app.badge",
                     title: "Badge",
                     detail: "Meeting Starting, Meeting Detected, and Meeting ended use a badge at the top right of the main display. This is the default. The notch is still in Settings → Appearance → Notification.",
@@ -2288,8 +2261,7 @@ private struct HomeIntroPage: View {
                 Row(symbol: "rectangle.tophalf.filled",
                     title: "Meeting Detected",
                     detail: "The card hides while the note is in front and comes back when you return to the meeting. Looking at the note no longer skips that Meet.")
-            ]
-        }
+        ]
     }
 
     private func rowView(_ row: Row) -> some View {
@@ -2317,10 +2289,6 @@ private struct HomeIntroPage: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-    }
-
-    private func openSettings() {
-        NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
     }
 }
 
@@ -7147,6 +7115,9 @@ private struct SavedSessionView: View {
     var autofocusNotes: Bool = false
     /// The note New Note just created. On leave, an untouched file is removed.
     var blankNoteURL: Binding<URL?> = .constant(nil)
+    /// First-run prompt on the practice note. Done dismisses it.
+    var practice: Bool = false
+    var onPracticeDone: () -> Void = {}
     /// Runs the enhance through the parent rather than calling `enhance()` here.
     var onEnhance: () -> Void = {}
     var onOpenTemplates: (Bool) -> Void = { _ in }
@@ -7216,7 +7187,7 @@ private struct SavedSessionView: View {
                     // the header's chip opens, not in a strip below this.
                     RichTextEditor(markdown: $notes, autofocus: autofocusNotes,
                                    onEnhanceBlock: engine.isAvailable ? enhanceBlock : nil,
-                                   bottomInset: showsAsk ? NoteAskBar.clearance : 0)
+                                   bottomInset: showsAsk && !practice ? NoteAskBar.clearance : 0)
                         .padding(.leading, 4)
                         .onChange(of: notes) { _, newValue in scheduleSave(newValue) }
                 }
@@ -7234,10 +7205,16 @@ private struct SavedSessionView: View {
         // The note itself, title included, softens behind an open chat thread and
         // behind recording consent. Twice the old Ask panel's radius: the text sits
         // directly on the note and needs the page pushed further back.
-        .blur(radius: (showsAsk && askThreadOpen) || consenting ? 14 : 0)
+        .blur(radius: (showsAsk && askThreadOpen) || consenting || practice ? 14 : 0)
         .animation(.easeInOut(duration: 0.2), value: askThreadOpen)
         .animation(.easeInOut(duration: 0.2), value: consenting)
-        .overlay(alignment: .bottom) { askBar }
+        .animation(.easeInOut(duration: 0.2), value: practice)
+        .overlay {
+            if practice { practiceCard }
+        }
+        .overlay(alignment: .bottom) {
+            if !practice { askBar }
+        }
         .navigationTitle("")
         .detailPanelBackground(inset: insetPanel)
         .onAppear { load(url); reloadEventInfo(url) }
@@ -7296,6 +7273,50 @@ private struct SavedSessionView: View {
                 blankNoteURL.wrappedValue = nil
             }
         }
+    }
+
+    private func practiceRow(symbol: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 16, height: 16)
+            Text(text)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// First-run prompt. The note behind it uses the same blur as recording consent.
+    private var practiceCard: some View {
+        ZStack {
+            Color.clear
+                .contentShape(Rectangle())
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Record this note")
+                    .font(.system(size: 18, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                practiceRow(symbol: "sidebar.left",
+                            text: "The sidebar icon, at the top left, opens the list of notes.")
+                practiceRow(symbol: "translate",
+                            text: "Set languages first. The translate button is beside record. Up to three extra languages for a call.")
+                practiceRow(symbol: "waveform",
+                            text: "The waveform starts the recording. You and the meeting are written on Transcript.")
+                practiceRow(symbol: "sparkles",
+                            text: "Under the title, choose a summary template. Enhance writes it when you stop, or when you run it.")
+                HStack {
+                    Spacer()
+                    Button("Done", action: onPracticeDone)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: 500, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
     }
 
     /// This note's chat. Clipped and inset to the panel so the dim it draws stops at

@@ -135,16 +135,7 @@ fi
 # ---- 3. Build the DMG -------------------------------------------------------
 echo "==> Building DMG"
 DMG="$EXPORT_DIR/$APP_NAME-$VERSION.dmg"
-STAGE="$(mktemp -d)"
-cp -R "$APP_PATH" "$STAGE/"
-ln -s /Applications "$STAGE/Applications"
-
-hdiutil create \
-  -volname "$APP_NAME" \
-  -srcfolder "$STAGE" \
-  -ov -format UDZO \
-  "$DMG"
-rm -rf "$STAGE"
+"$ROOT/scripts/make-dmg.sh" "$APP_PATH" "$DMG" "$APP_NAME"
 
 echo "==> Signing the DMG"
 codesign --force --sign "$SIGN_ID" --timestamp "$DMG"
