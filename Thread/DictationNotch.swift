@@ -391,8 +391,11 @@ private enum SpellingCommand {
 }
 
 @MainActor
-final class DictationNotchSession {
+final class DictationNotchSession: ObservableObject {
     static let shared = DictationNotchSession()
+
+    /// Finished lines pasted at the cursor. Onboarding watches this for the one try.
+    @Published private(set) var deliveries = 0
 
     /// Glossary pass. `learn` stores a new hearing of a saved word.
     var correct: (@MainActor (String, Bool) -> String)?
@@ -942,6 +945,7 @@ final class DictationNotchSession {
     private func deliver(_ text: String, element: AXUIElement?, app: NSRunningApplication?) async {
         let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !line.isEmpty else { return }
+        deliveries += 1
         let target = app?.isTerminated == false ? app : nil
         if let target, target.processIdentifier != NSRunningApplication.current.processIdentifier {
             target.activate(options: [.activateIgnoringOtherApps])

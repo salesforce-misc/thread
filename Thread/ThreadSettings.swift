@@ -92,7 +92,7 @@ private struct AppearanceSettingsPane: View {
     }
 }
 
-private enum NotificationStyle: String, CaseIterable, Identifiable {
+enum NotificationStyle: String, CaseIterable, Identifiable {
     case notch
     case badge
 
@@ -106,7 +106,7 @@ private enum NotificationStyle: String, CaseIterable, Identifiable {
     }
 }
 
-private struct NotificationStylePicker: View {
+struct NotificationStylePicker: View {
     var selection: NotificationStyle
     var choose: (NotificationStyle) -> Void
 
@@ -144,7 +144,7 @@ private struct NotificationStylePicker: View {
 }
 
 /// A sketch of the two alerts. Both cards use the notch's glass.
-private struct NotificationShapePreview: View {
+struct NotificationShapePreview: View {
     var style: NotificationStyle
 
     var body: some View {
@@ -429,28 +429,33 @@ private struct ContextSettingsPane: View {
 }
 
 /// Click, press a key with a modifier, and that shortcut starts and stops dictation.
-private struct ShortcutSetting: View {
+struct ShortcutSetting: View {
+    var showsHelp = true
     @StateObject private var recorder = ShortcutRecorder()
 
     var body: some View {
-        LabeledContent("Shortcut") {
-            Button(recorder.buttonTitle) {
-                recorder.listening ? recorder.cancel() : recorder.begin()
+        VStack(alignment: .leading, spacing: 4) {
+            LabeledContent("Shortcut") {
+                Button(recorder.buttonTitle) {
+                    recorder.listening ? recorder.cancel() : recorder.begin()
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Change dictation shortcut")
             }
-            .buttonStyle(.bordered)
-            .accessibilityLabel("Change dictation shortcut")
+            if showsHelp || recorder.listening {
+                Text(recorder.listening
+                     ? "Press Fn, Control, or Option, then release. Or hold one and press a key. Esc cancels."
+                     : "Starts and stops dictation, including when another app is in front.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
         }
-        Text(recorder.listening
-             ? "Press Fn, Control, or Option, then release. Or hold one and press a key. Esc cancels."
-             : "Starts and stops dictation, including when another app is in front.")
-            .font(.callout)
-            .foregroundStyle(.secondary)
-            .onDisappear { recorder.cancel() }
+        .onDisappear { recorder.cancel() }
     }
 }
 
 @MainActor
-private final class ShortcutRecorder: ObservableObject {
+final class ShortcutRecorder: ObservableObject {
     @Published var shortcut = DictationShortcut.current
     @Published var listening = false
     /// Modifiers held while choosing. Control alone is not a finished shortcut,
