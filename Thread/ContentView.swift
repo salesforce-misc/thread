@@ -514,9 +514,6 @@ struct ContentView: View {
                   !composingNew, pendingRecordingStart == nil else { return }
             nav.item = .home
         }
-        .onChange(of: capture.notes) { _, newValue in
-            promoteIfNeeded(newValue)
-        }
         .onChange(of: search.isActive) { _, active in
             // Search filters the sidebar list, so make sure it's visible, and
             // refresh the index the moment search opens.
@@ -1449,6 +1446,7 @@ struct ContentView: View {
                               languageChoices: languageChoices,
                               onExtraLanguages: commitExtraLanguages,
                               onStart: startCapture,
+                              onLiveNotes: promoteIfNeeded,
                               onSearch: nil,
                               onAI: isCompact ? askAI : nil,
                               onGlossary: nil,
@@ -2168,10 +2166,26 @@ private struct HomeIntroPage: View {
 
     private var rows: [Row] {
         [
+                Row(symbol: "keyboard",
+                    title: "Notes",
+                    detail: "Typing in a note stays responsive. The note is saved after a pause, or when you leave it.",
+                    heading: "1.0.25"),
+                Row(symbol: "textformat",
+                    title: "Format",
+                    detail: "Select text and a bar appears for Text, headings, bold, italic, strikethrough, link, and lists. It closes when you click away."),
+                Row(symbol: "rectangle.compress.vertical",
+                    title: "Series",
+                    detail: "Click a series to fold its dates. Click it again to open the summary."),
+                Row(symbol: "folder",
+                    title: "Folders",
+                    detail: "A folder inside My Notes shows as its own name."),
+                Row(symbol: "phone.down",
+                    title: "Leaving a call",
+                    detail: "Leaving a Meet, Teams, or Zoom call in Chrome can end the recording even if the tab stays open. Stop still works. Mute still follows the mute button that is on screen."),
                 Row(symbol: "sparkles",
                     title: "Setup",
                     detail: "The first time Thread opens, it asks for access, how alerts look, the language, and dictation. Calendar connects to Apple Calendar. Slack stays optional.",
-                    heading: "1.0.24"),
+                    heading: "Previous · 1.0.24"),
                 Row(symbol: "arrow.right.circle",
                     title: "Install",
                     detail: "The download window shows where to drag Thread into Applications."),
@@ -2952,6 +2966,29 @@ enum TaskFilter: String {
     case open
 }
 
+/// Move targets. A folder inside My Notes is shown as its own name, not "My Notes / …".
+@MainActor
+private func folderChoices(in store: SessionStore, skipping parent: URL?) -> [(url: URL, title: String)] {
+    var result: [(url: URL, title: String)] = []
+    func walk(_ node: LibraryNode, title: String, inboxRoot: Bool) {
+        if parent == nil || !store.sameFolder(node.url, parent!) {
+            result.append((node.url, title))
+        }
+        for child in node.folders {
+            let next = inboxRoot ? child.name : "\(title) / \(child.name)"
+            walk(child, title: next, inboxRoot: false)
+        }
+    }
+    for group in store.groups {
+        if store.isInbox(group.folderURL) {
+            walk(group.node, title: "My Notes", inboxRoot: true)
+        } else {
+            walk(group.node, title: group.name, inboxRoot: false)
+        }
+    }
+    return result
+}
+
 private struct Sidebar: View {
     @ObservedObject var store: SessionStore
     @ObservedObject var search: SearchController
@@ -3417,7 +3454,24 @@ private struct Sidebar: View {
         .padding(.leading, indent(depth))
         .padding(.trailing, 6)
         .contentShape(Rectangle())
-        .onTapGesture { openSeries(title: title, files: files, folder: folder) }
+        .onTapGesture {
+            let seriesItem = SidebarItem.session(seriesURL)
+            if isSeriesCollapsed(title, in: folder) {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    toggleSeries(title, in: folder)
+                }
+                openSeries(title: title, files: files, folder: folder)
+            } else {
+                let stay = nav.item
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    toggleSeries(title, in: folder)
+                }
+                guard stay != seriesItem else { return }
+                DispatchQueue.main.async {
+                    if nav.item == seriesItem { nav.item = stay }
+                }
+            }
+        }
         .draggable(SeriesDrag(paths: paths))
         .contextMenu {
             Menu("Move to") {
@@ -3528,21 +3582,7 @@ private struct Sidebar: View {
     }
 
     private var moveDestinations: [(url: URL, title: String)] {
-        var result: [(url: URL, title: String)] = []
-        func walk(_ node: LibraryNode, title: String) {
-            result.append((node.url, title))
-            for child in node.folders {
-                walk(child, title: "\(title) / \(child.name)")
-            }
-        }
-        for group in store.groups {
-            if store.isInbox(group.folderURL) {
-                walk(group.node, title: "My Notes")
-            } else {
-                walk(group.node, title: group.name)
-            }
-        }
-        return result
+        folderChoices(in: store, skipping: nil)
     }
 
     private func isEditing(_ url: URL) -> Bool {
@@ -3616,6 +3656,8 @@ private struct SessionDetailView: View {
     var languageChoices: [NoteLanguages.Choice] = []
     var onExtraLanguages: ([String]) -> Void = { _ in }
     var onStart: () -> Void = {}
+    /// Typed notes during a live session. Does not rebuild the window.
+    var onLiveNotes: (String) -> Void = { _ in }
     /// When non-nil (compact idle), a search glass sits above Start; tapping it
     /// opens the pill inside the sidebar.
     var onSearch: (() -> Void)? = nil
@@ -3646,9 +3688,12 @@ private struct SessionDetailView: View {
     var body: some View {
         VStack(spacing: 0) {
             if pane == .notes {
-                RichTextEditor(markdown: $capture.notes, autofocus: autofocusNotes,
-                               onEnhanceBlock: engine.isAvailable ? enhanceBlock : nil,
-                               bottomInset: showsAsk ? NoteAskBar.clearance : 0)
+                ObservedNoteEditor(buffer: capture.noteBuffer,
+                                   autofocus: autofocusNotes,
+                                   onEnhanceBlock: engine.isAvailable ? enhanceBlock : nil,
+                                   bottomInset: showsAsk ? NoteAskBar.clearance : 0,
+                                   onEdit: onLiveNotes)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 TranscriptView(lines: capture.lines,
                                bottomInset: showsAsk ? NoteAskBar.clearance : 0)
@@ -7141,8 +7186,16 @@ private struct SavedSessionView: View {
     var onCandidates: ([GlossaryCandidate]) -> Void = { _ in }
     @State private var segments: [TranscriptSegment] = []
     @State private var lines: [ParsedLine] = []
-    @State private var notes = ""
+    /// The note text. A class held by @State so keystrokes do not redraw this view.
+    @State private var noteBuffer = NoteBuffer()
     @State private var loadedNotes = ""
+    private var notes: String {
+        get {
+            noteBuffer.flush()
+            return noteBuffer.markdown
+        }
+        nonmutating set { noteBuffer.markdown = newValue }
+    }
     @State private var tasks: [TaskItem] = []
     @State private var saveTask: Task<Void, Never>?
     @State private var editingTitle = false
@@ -7185,11 +7238,13 @@ private struct SavedSessionView: View {
                 } else {
                     // The editor gets the whole pane: tasks live in the docked column
                     // the header's chip opens, not in a strip below this.
-                    RichTextEditor(markdown: $notes, autofocus: autofocusNotes,
-                                   onEnhanceBlock: engine.isAvailable ? enhanceBlock : nil,
-                                   bottomInset: showsAsk && !practice ? NoteAskBar.clearance : 0)
+                    ObservedNoteEditor(buffer: noteBuffer,
+                                       autofocus: autofocusNotes,
+                                       onEnhanceBlock: engine.isAvailable ? enhanceBlock : nil,
+                                       bottomInset: showsAsk && !practice ? NoteAskBar.clearance : 0,
+                                       onEdit: { scheduleSave($0) })
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .padding(.leading, 4)
-                        .onChange(of: notes) { _, newValue in scheduleSave(newValue) }
                 }
             } else {
                 transcript
@@ -7585,23 +7640,7 @@ private struct SavedSessionView: View {
     }
 
     private var eventFolders: [(url: URL, title: String)] {
-        var result: [(url: URL, title: String)] = []
-        func walk(_ node: LibraryNode, title: String) {
-            if !store.sameFolder(node.url, url.deletingLastPathComponent()) {
-                result.append((node.url, title))
-            }
-            for child in node.folders {
-                walk(child, title: "\(title) / \(child.name)")
-            }
-        }
-        for group in store.groups {
-            if store.isInbox(group.folderURL) {
-                walk(group.node, title: "My Notes")
-            } else {
-                walk(group.node, title: group.name)
-            }
-        }
-        return result
+        folderChoices(in: store, skipping: url.deletingLastPathComponent())
     }
 
     /// Nil while the note sits in My Notes. A folder shows its name next to the icon.

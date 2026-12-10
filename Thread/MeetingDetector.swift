@@ -167,10 +167,14 @@ enum FirefoxTabs {
     }
 }
 
-/// Reads one browser's open tabs via AppleScript. NSAppleScript is main-thread only.
+/// Reads one browser's open tabs via AppleScript. The script runs off the click
+/// thread. A failed read is an error, not an empty tab list.
 final class BrowserTabsReader: @unchecked Sendable {
     private var script: NSAppleScript?
     private let source: String
+    private let queue = DispatchQueue(label: "com.thread.browser-tabs")
+    private let lock = NSLock()
+    private var busy = false
 
     /// Chrome exposes `title`. Safari exposes `name`.
     init(application: String, tabTitleProperty: String) {
@@ -192,16 +196,27 @@ final class BrowserTabsReader: @unchecked Sendable {
     }
 
     /// Reads all tabs. Calls back with either the tabs or an AppleScript error.
-    /// The script runs on the main thread: NSAppleScript misses the Automation
-    /// prompt and often errors when executed from a background queue.
+    /// A read already running reports an error so the caller keeps the last answer.
     func read(completion: @escaping @Sendable ([TabInfo]?, Int?, String?) -> Void) {
-        let run = {
-            if self.script == nil { self.script = NSAppleScript(source: self.source) }
-            guard let script = self.script else {
-                completion(nil, nil, "Could not compile the browser script")
+        lock.lock()
+        if busy {
+            lock.unlock()
+            completion(nil, 1, "busy")
+            return
+        }
+        busy = true
+        lock.unlock()
+        queue.async { [self] in
+            defer {
+                lock.lock()
+                busy = false
+                lock.unlock()
+            }
+            if script == nil { script = NSAppleScript(source: source) }
+            guard let script else {
+                completion(nil, 1, "Could not compile the browser script")
                 return
             }
-
             var errorInfo: NSDictionary?
             let result = script.executeAndReturnError(&errorInfo)
             if let errorInfo {
@@ -210,7 +225,6 @@ final class BrowserTabsReader: @unchecked Sendable {
                 completion(nil, code, message)
                 return
             }
-
             let joined = result.stringValue ?? ""
             let tabs = joined
                 .split(separator: "\n", omittingEmptySubsequences: true)
@@ -221,11 +235,6 @@ final class BrowserTabsReader: @unchecked Sendable {
                     return TabInfo(url: url, title: title)
                 }
             completion(tabs, nil, nil)
-        }
-        if Thread.isMainThread {
-            run()
-        } else {
-            DispatchQueue.main.async(execute: run)
         }
     }
 }
@@ -313,12 +322,20 @@ final class MeetingDetector: ObservableObject {
     /// When the room link first disappeared. Join navigates for a moment;
     /// that gap is not the end of the meeting.
     private var missingSince: Date?
+    /// Goodbye-page read. The click thread never waits on it.
+    private var leftCheckRunning = false
+    /// Last finished answer. Kept only for the room that was asked about.
+    private var leftAnswerCode: String?
+    private var leftAnswerIsLeft = false
     /// Stable id for the Zoom app meeting that is open right now.
     private var zoomDesktopCode: String?
     /// Stable id for the Teams app call that is open right now.
     private var teamsDesktopCode: String?
     /// Stable id for the Teams call open in Chrome right now.
     private var teamsChromeCode: String?
+    private var teamsLookRunning = false
+    private var teamsLook: TeamsChromeMeeting.Look?
+    private var zoomLookRunning = false
 
     // MARK: - Lifecycle
 
@@ -398,12 +415,8 @@ final class MeetingDetector: ObservableObject {
             }
             sem.signal()
         }
-        if Thread.isMainThread {
-            reader.read(completion: finish)
-        } else {
-            DispatchQueue.main.async { reader.read(completion: finish) }
-            if sem.wait(timeout: .now() + 1.5) == .timedOut { return .unknown }
-        }
+        reader.read(completion: finish)
+        if sem.wait(timeout: .now() + 1.5) == .timedOut { return .unknown }
         if box.unknown { return .unknown }
         let found = box.urls.contains { url in snippets.contains { url.contains($0) } }
         return found ? .present : .absent
@@ -432,21 +445,16 @@ final class MeetingDetector: ObservableObject {
             finish(title: detected?.title ?? "Microsoft Teams", code: code)
             return
         }
-        if let teamsChrome = TeamsChromeMeeting.current() {
+        startTeamsChromeLookIfNeeded()
+        if case .inCall(let teamsChrome) = teamsLook {
             handleTeamsChromeCall(teamsChrome)
             return
         }
-        if teamsChromeCode != nil {
-            switch Self.chromeTabState(matching: ["teams.microsoft", "teams.live"]) {
-            case .present, .unknown:
-                pacePoll()
-                return
-            case .absent:
-                let code = teamsChromeCode ?? "teams-chrome"
-                teamsChromeCode = nil
-                finish(title: detected?.title ?? "Microsoft Teams", code: code)
-                return
-            }
+        if teamsChromeCode != nil, isRunning(bundleID: chromeBundleID) {
+            // A failed look does not end the call. Controls confirmed gone are
+            // handled when that look finishes. The tab staying open is not enough.
+            pacePoll()
+            return
         }
         let chromeUp = isRunning(bundleID: chromeBundleID)
         let safariUp = isRunning(bundleID: safariBundleID)
@@ -498,6 +506,14 @@ final class MeetingDetector: ObservableObject {
                 guard let self else { return }
                 let tabs = self.tabsForFrontBrowser(
                     chrome: buckets.chrome, safari: buckets.safari, firefox: firefoxTabs)
+                // Chrome did not answer. An empty list would look like the room closed.
+                if chrome, buckets.failures.contains(where: { $0.name == "Chrome" }),
+                   let failure = buckets.failures.first(where: { $0.name == "Chrome" }) {
+                    self.handle(tabs: nil, permissionCode: failure.code,
+                                errorMessage: failure.message, browserName: failure.name,
+                                leftPage: false)
+                    return
+                }
                 if tabs.isEmpty, let failure = buckets.failures.first {
                     self.handle(tabs: nil, permissionCode: failure.code,
                                 errorMessage: failure.message, browserName: failure.name,
@@ -511,14 +527,71 @@ final class MeetingDetector: ObservableObject {
                     return
                 }
                 let follow = self.trackedCode ?? self.sessionCode
+                let left = self.cachedLeftPage(for: follow)
+                self.handle(tabs: tabs, permissionCode: nil, errorMessage: nil,
+                            browserName: "browser", leftPage: left)
+                let asked = self.trackedCode ?? self.sessionCode ?? follow
+                self.startLeftCheckIfNeeded(tabs: tabs, code: asked)
+            }
+        }
+    }
+
+    /// A finished goodbye answer for this room. A question still out is skipped.
+    private func cachedLeftPage(for code: String?) -> Bool {
+        guard leftAnswerIsLeft else { return false }
+        return leftAnswerCode == code
+    }
+
+    /// One goodbye read at a time. The poll does not wait. An answer for a room
+    /// that is no longer open is thrown away.
+    private func startLeftCheckIfNeeded(tabs: [TabInfo], code: String?) {
+        guard !leftCheckRunning else { return }
+        switch MeetPageButton.latest() {
+        case .present:
+            // The mute read still sees the button. Don't ask Chrome again.
+            if leftAnswerCode == code { leftAnswerIsLeft = false }
+            return
+        case .missing:
+            break
+        case nil:
+            return
+        }
+        leftCheckRunning = true
+        let asked = code
+        ChromeMeetLeftScript.shared.read(code: asked) { [weak self] answer in
+            switch answer {
+            case .left:
+                Task { @MainActor in self?.finishLeftCheck(tabs: tabs, asked: asked, read: .left) }
+            case .inCall:
+                Task { @MainActor in self?.finishLeftCheck(tabs: tabs, asked: asked, read: .inCall) }
+            case .missing:
                 DispatchQueue.global(qos: .utility).async {
-                    let left = MeetLeftPage.isShowing(tabs: tabs, code: follow)
-                    Task { @MainActor in
-                        self.handle(tabs: tabs, permissionCode: nil, errorMessage: nil,
-                                    browserName: "browser", leftPage: left)
-                    }
+                    let left = MeetLeftPage.isShowing(tabs: tabs, code: asked)
+                    let read: LeftRead = left ? .left : .unknown
+                    Task { @MainActor in self?.finishLeftCheck(tabs: tabs, asked: asked, read: read) }
                 }
             }
+        }
+    }
+
+    private enum LeftRead { case left, inCall, unknown }
+
+    /// A failed read does not change the last answer, so a live room is not ended.
+    private func finishLeftCheck(tabs: [TabInfo], asked: String?, read: LeftRead) {
+        leftCheckRunning = false
+        let now = trackedCode ?? sessionCode
+        guard asked == now else { return }
+        switch read {
+        case .unknown:
+            return
+        case .inCall:
+            leftAnswerCode = asked
+            leftAnswerIsLeft = false
+        case .left:
+            leftAnswerCode = asked
+            leftAnswerIsLeft = true
+            handle(tabs: tabs, permissionCode: nil, errorMessage: nil,
+                   browserName: "browser", leftPage: true)
         }
     }
 
@@ -714,6 +787,8 @@ final class MeetingDetector: ObservableObject {
             trackedCode = code
             sessionCode = code
             leftPageURL = nil
+            leftAnswerCode = nil
+            leftAnswerIsLeft = false
             pendingCode = nil
             endActiveRecording()
             if !suppressedDetect(code, switching: true) {
@@ -921,6 +996,44 @@ final class MeetingDetector: ObservableObject {
         pacePoll()
     }
 
+    /// Leave and mute are read off the click thread. A failed look does not end the call.
+    private func startTeamsChromeLookIfNeeded() {
+        guard !teamsLookRunning else { return }
+        guard isRunning(bundleID: chromeBundleID) else { return }
+        if teamsChromeCode == nil, trackedCode != nil { return }
+        teamsLookRunning = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let look = TeamsChromeMeeting.look()
+            Task { @MainActor in
+                guard let self else { return }
+                self.teamsLookRunning = false
+                self.teamsLook = look
+                guard case .notInCall = look, let code = self.teamsChromeCode else { return }
+                self.teamsChromeCode = nil
+                self.finish(title: self.detected?.title ?? "Microsoft Teams", code: code)
+            }
+        }
+    }
+
+    /// The web client tab is still open. Leave and mute gone means the call ended.
+    private func startZoomChromeLookIfNeeded(code: String, title: String, url: String) {
+        guard !zoomLookRunning else { return }
+        zoomLookRunning = true
+        let asked = code
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let look = ZoomWebCall.look()
+            Task { @MainActor in
+                guard let self else { return }
+                self.zoomLookRunning = false
+                guard case .notInCall = look else { return }
+                let now = self.trackedCode ?? self.sessionCode
+                guard now == asked else { return }
+                self.offerEnd(title: title, code: asked)
+                self.noteLeftPage(url: url, title: title)
+            }
+        }
+    }
+
     /// A Teams call in Chrome. Leave and the mic button mean the meeting is open.
     private func handleTeamsChromeCall(_ meeting: TeamsChromeMeeting.Room) {
         if teamsChromeCode == nil {
@@ -964,6 +1077,7 @@ final class MeetingDetector: ObservableObject {
         }
         meetingIcon = "Zoom"
         noteRoom(code: code, title: title)
+        startZoomChromeLookIfNeeded(code: code, title: title, url: tab.url)
         let meeting = DetectedMeeting(source: "Zoom", title: title, code: code, url: tab.url,
                                       isInCall: true, icon: "Zoom")
         if detected != meeting {
@@ -1007,23 +1121,39 @@ enum TeamsChromeMeeting {
         var title: String
     }
 
-    static func current() -> Room? {
+    enum Look { case inCall(Room), notInCall, unavailable }
+
+    /// Finished look. Chrome not answering is unavailable, not "the call ended".
+    static func look() -> Look {
         guard let app = NSRunningApplication
-            .runningApplications(withBundleIdentifier: "com.google.Chrome").first else { return nil }
+            .runningApplications(withBundleIdentifier: "com.google.Chrome").first else { return .unavailable }
         let element = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetAttributeValue(element, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         var windowsRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-              let windows = windowsRef as? [AXUIElement] else { return nil }
+              let windows = windowsRef as? [AXUIElement] else { return .unavailable }
+        var sawTeamsPage = false
         for window in windows {
-            if let title = meetingTitle(in: window) {
-                return Room(title: title)
+            switch hit(in: window) {
+            case .call(let title):
+                return .inCall(Room(title: title))
+            case .page:
+                sawTeamsPage = true
+            case .none:
+                break
             }
         }
+        return sawTeamsPage ? .notInCall : .unavailable
+    }
+
+    private enum Hit { case call(String), page, none }
+
+    static func current() -> Room? {
+        if case .inCall(let room) = look() { return room }
         return nil
     }
 
-    private static func meetingTitle(in root: AXUIElement) -> String? {
+    private static func hit(in root: AXUIElement) -> Hit {
         var sawTeams = false
         var sawLeave = false
         var sawMic = false
@@ -1065,7 +1195,7 @@ enum TeamsChromeMeeting {
             if sawTeams && sawLeave && sawMic {
                 let cleaned = title.replacingOccurrences(of: "| Microsoft Teams", with: "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                return cleaned.isEmpty ? "Microsoft Teams" : cleaned
+                return .call(cleaned.isEmpty ? "Microsoft Teams" : cleaned)
             }
             guard depth < 24 else { continue }
             var childrenRef: CFTypeRef?
@@ -1074,7 +1204,7 @@ enum TeamsChromeMeeting {
                 for child in children { queue.append((child, depth + 1)) }
             }
         }
-        return nil
+        return sawTeams ? .page : .none
     }
 }
 
@@ -1193,6 +1323,68 @@ enum ZoomDesktopMeeting {
     }
 }
 
+/// A Zoom call in Chrome. Leave and the mic button mean the meeting is still open.
+enum ZoomWebCall {
+    enum Look { case inCall, notInCall, unavailable }
+
+    static func look() -> Look {
+        guard let app = NSRunningApplication
+            .runningApplications(withBundleIdentifier: "com.google.Chrome").first else { return .unavailable }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetAttributeValue(element, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let windows = windowsRef as? [AXUIElement] else { return .unavailable }
+        var sawClient = false
+        for window in windows {
+            switch classify(window) {
+            case .inCall: return .inCall
+            case .client: sawClient = true
+            case .other: break
+            }
+        }
+        return sawClient ? .notInCall : .unavailable
+    }
+
+    private enum Hit { case inCall, client, other }
+
+    private static func classify(_ root: AXUIElement) -> Hit {
+        var sawZoom = false
+        var sawLeave = false
+        var sawMic = false
+        var queue: [(AXUIElement, Int)] = [(root, 0)]
+        var index = 0
+        while index < queue.count, index < 4_000 {
+            let (element, depth) = queue[index]
+            index += 1
+            var roleRef: CFTypeRef?
+            let role = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success
+                ? (roleRef as? String ?? "") : ""
+            func text(_ attribute: String) -> String {
+                var value: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
+                      let string = value as? String else { return "" }
+                return string.lowercased()
+            }
+            let blob = [text("AXURL"), text(kAXTitleAttribute as String), text(kAXDescriptionAttribute as String)]
+                .joined(separator: " ")
+            if blob.contains("zoom.us/wc/") { sawZoom = true }
+            if role == "AXButton" {
+                if blob.contains("leave") { sawLeave = true }
+                if blob.contains("mute") || blob.contains("unmute") { sawMic = true }
+            }
+            if sawZoom && sawLeave && sawMic { return .inCall }
+            guard depth < 24 else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement] {
+                for child in children { queue.append((child, depth + 1)) }
+            }
+        }
+        return sawZoom ? .client : .other
+    }
+}
+
 /// The Zoom web client room, `zoom.us/wc/<id>`. The plain join link does not count.
 enum ZoomRoom {
     private static let regex = try! NSRegularExpression(
@@ -1220,6 +1412,62 @@ enum MeetRoom {
         guard let match = regex.firstMatch(in: url, range: range),
               let codeRange = Range(match.range(at: 1), in: url) else { return nil }
         return String(url[codeRange])
+    }
+}
+
+/// Front Meet tab only. A live call still has the mute button, so the page is not read.
+private final class ChromeMeetLeftScript: @unchecked Sendable {
+    enum Answer { case left, inCall, missing }
+
+    static let shared = ChromeMeetLeftScript()
+
+    /// The mute read already found the button gone. This only reads the short page.
+    private static let javaScript =
+        "(function(){var t=(document.body&&document.body.innerText||'').slice(0,500).toLowerCase();" +
+        "if(t.indexOf('you left the meeting')!==-1||t.indexOf('return to home screen')!==-1)return 'left';" +
+        "return 'in';})()"
+
+    private var script: NSAppleScript?
+    private var compiledFor: String?
+    private let queue = DispatchQueue(label: "com.thread.meet-left")
+
+    func read(code: String?, completion: @escaping @Sendable (Answer) -> Void) {
+        queue.async { [self] in
+            let key = code ?? ""
+            if script == nil || compiledFor != key {
+                let roomCheck = key.isEmpty ? "" : "if u does not contain \"\(key)\" then return \"missing\""
+                script = NSAppleScript(source: """
+                tell application "Google Chrome"
+                    if (count of windows) is 0 then return "missing"
+                    set t to active tab of front window
+                    try
+                        set u to URL of t
+                    on error
+                        return "missing"
+                    end try
+                    if u does not contain "meet.google.com/" then return "missing"
+                    \(roomCheck)
+                    try
+                        return execute t javascript "\(Self.javaScript)"
+                    on error
+                        return "missing"
+                    end try
+                end tell
+                """)
+                compiledFor = key
+            }
+            var errorInfo: NSDictionary?
+            let result = script?.executeAndReturnError(&errorInfo)
+            if errorInfo != nil {
+                completion(.missing)
+                return
+            }
+            switch result?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            case "left": completion(.left)
+            case "in": completion(.inCall)
+            default: completion(.missing)
+            }
+        }
     }
 }
 

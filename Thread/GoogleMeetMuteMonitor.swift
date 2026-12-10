@@ -331,6 +331,12 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
 
     private func schedulePageMuteRead() {
         guard recordingActive, !pageReadQueued else { return }
+        if TypingPace.shared.isTyping {
+            TypingPace.shared.deliver(coalesce: "mute") { [weak self] in
+                self?.schedulePageMuteRead()
+            }
+            return
+        }
         guard !NSRunningApplication.runningApplications(
             withBundleIdentifier: "com.google.Chrome"
         ).isEmpty else { return }
@@ -344,10 +350,14 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
                 case .muted:
                     self.pageMuted = true
                     self.pageAt = Date()
+                    MeetPageButton.note(.present)
                 case .open:
                     self.pageMuted = false
                     self.pageAt = Date()
-                case .missing, .failed:
+                    MeetPageButton.note(.present)
+                case .missing:
+                    MeetPageButton.note(.missing)
+                case .failed:
                     break
                 }
                 _ = self.applyFreshPageMute()
@@ -1467,6 +1477,29 @@ final class BrowserMeetingMuteMonitor: @unchecked Sendable {
     }
 }
 
+/// The mute read's latest look at the Meet button. Fresh for the same 2.5s
+/// the mute decision trusts. A failed read does not change it.
+enum MeetPageButton {
+    enum State { case present, missing }
+    private static let lock = NSLock()
+    private static var state: State?
+    private static var at = Date.distantPast
+
+    static func note(_ state: State) {
+        lock.lock()
+        self.state = state
+        at = Date()
+        lock.unlock()
+    }
+
+    static func latest() -> State? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let state, Date().timeIntervalSince(at) < 2.5 else { return nil }
+        return state
+    }
+}
+
 /// Asks the Meet tab whether its own microphone button is muted.
 /// Chrome runs the script only when Allow JavaScript from Apple Events is on.
 private final class ChromeMeetMuteScript: @unchecked Sendable {
@@ -1480,9 +1513,12 @@ private final class ChromeMeetMuteScript: @unchecked Sendable {
     static let shared = ChromeMeetMuteScript()
 
     /// One lookup on the mic button. No walk of the page.
+    /// A hidden leftover control does not count. Only a button on screen is the live mic.
     private static let javaScript =
-        "(function(){var list=document.querySelectorAll('[data-is-muted]');" +
-        "for(var i=0;i<list.length;i++){var b=list[i];" +
+        "(function(){function vis(el){if(!el||el.getAttribute('aria-hidden')==='true')return false;" +
+        "var r=el.getClientRects();return !!(r&&r.length&&r[0].width>0&&r[0].height>0);}" +
+        "var list=document.querySelectorAll('[data-is-muted]');" +
+        "for(var i=0;i<list.length;i++){var b=list[i];if(!vis(b))continue;" +
         "var blob=(b.getAttribute('aria-label')||'')+'\\n'+(b.innerText||'');" +
         "if(/\\bmic_off\\b/.test(blob)||/(^|\\n)mic(\\n|$)/.test(blob)||/microphone/i.test(blob)){" +
         "return b.getAttribute('data-is-muted')==='true'?'muted':'open';}}" +

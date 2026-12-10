@@ -106,6 +106,103 @@ final class LiveLines: ObservableObject {
     func bumpRevision() { transcriptRevision &+= 1 }
 }
 
+/// The note being typed. Published on its own so a keystroke does not rebuild
+/// the window that is also drawing the transcript.
+@MainActor
+final class NoteBuffer: ObservableObject {
+    /// Markdown SwiftUI is allowed to see. Keystrokes update this after a pause.
+    @Published var markdown: String = ""
+    /// Reads the text view immediately. Set while that editor is on screen.
+    var pull: (() -> String)?
+    var pullOwner: ObjectIdentifier?
+
+    /// Publishes letters that are still only in the text view.
+    func flush() {
+        _ = pull?()
+    }
+}
+
+/// While a letter is being typed, meeting work waits and runs once the typing pauses.
+/// Finished lines are kept in order. Live words collapse to the latest one.
+/// Speaker samples are not touched; only the label update waits.
+final class TypingPace: @unchecked Sendable {
+    static let shared = TypingPace()
+    private let lock = NSLock()
+    private var quietUntil = Date.distantPast
+    private var pending: [(key: String?, work: @MainActor () -> Void)] = []
+    private var flushArmed = false
+    /// Long enough that a normal gap between letters still counts as typing.
+    private let gap: TimeInterval = 0.45
+
+    var isTyping: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return Date() < quietUntil
+    }
+
+    func noteKeystroke() {
+        lock.lock()
+        quietUntil = Date().addingTimeInterval(gap)
+        lock.unlock()
+        armFlush()
+    }
+
+    /// Runs `work` now, or holds it until typing pauses.
+    /// The same `key` keeps only the latest call. `nil` keeps every call, in order.
+    func deliver(coalesce key: String?, _ work: @escaping @MainActor () -> Void) {
+        lock.lock()
+        let typing = Date() < quietUntil
+        if typing {
+            if let key, let last = pending.indices.last, pending[last].key == key {
+                pending[last] = (key, work)
+            } else {
+                pending.append((key, work))
+            }
+            lock.unlock()
+            armFlush()
+            return
+        }
+        lock.unlock()
+        Task { @MainActor in work() }
+    }
+
+    private func armFlush() {
+        lock.lock()
+        let delay = max(0.05, quietUntil.timeIntervalSinceNow)
+        if flushArmed {
+            lock.unlock()
+            return
+        }
+        flushArmed = true
+        lock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.flush()
+        }
+    }
+
+    private func flush() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        lock.lock()
+        if Date() < quietUntil {
+            let delay = max(0.05, quietUntil.timeIntervalSinceNow)
+            lock.unlock()
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.flush()
+            }
+            return
+        }
+        let batch = pending
+        pending.removeAll()
+        flushArmed = false
+        lock.unlock()
+        MainActor.assumeIsolated {
+            for item in batch {
+                item.work()
+            }
+        }
+    }
+}
+
 @MainActor
 final class AudioCaptureController: NSObject, ObservableObject {
 
@@ -144,7 +241,18 @@ final class AudioCaptureController: NSObject, ObservableObject {
     var localUserName: String? { lines.localUserName }
     var transcriptRevision: Int { lines.transcriptRevision }
     /// Free-form user notes (Markdown) for the in-progress session.
-    @Published var notes = ""
+    /// Held off this object so typing does not republish the recording.
+    let noteBuffer = NoteBuffer()
+    var notes: String {
+        get {
+            noteBuffer.flush()
+            return noteBuffer.markdown
+        }
+        set {
+            guard noteBuffer.markdown != newValue else { return }
+            noteBuffer.markdown = newValue
+        }
+    }
 
     /// Title for the in-progress session.
     var currentTitle = ""
@@ -343,7 +451,9 @@ final class AudioCaptureController: NSObject, ObservableObject {
     /// main-actor label update.
     private func startSpeakerDetection() {
         speakerMonitor.timeline.onSample = { [weak self] in
-            Task { @MainActor [weak self] in self?.reconcileSpeakerNames() }
+            TypingPace.shared.deliver(coalesce: "speaker") { [weak self] in
+                self?.reconcileSpeakerNames()
+            }
         }
         speakerMonitor.start()
     }
@@ -572,7 +682,7 @@ final class AudioCaptureController: NSObject, ObservableObject {
             }
             meeting.onWinner = { [weak self] text, isFinal, label, spokenAt, spokenEnd in
                 let speaker: Speaker = source == .mic ? .you : .meeting
-                Task { @MainActor in
+                TypingPace.shared.deliver(coalesce: isFinal ? nil : "winner-\(speaker.rawValue)") {
                     guard let self else { return }
                     let multi = !self.peerLocaleIDs.isEmpty
                     if speaker == .you { self.lines.youVolatile = "" }
@@ -592,7 +702,7 @@ final class AudioCaptureController: NSObject, ObservableObject {
             }
             meeting.onPhases = { [weak self] phases in
                 let speaker: Speaker = source == .mic ? .you : .meeting
-                Task { @MainActor in
+                TypingPace.shared.deliver(coalesce: "phases-\(speaker.rawValue)") {
                     guard let self else { return }
                     let origin = self.startedAt ?? Date()
                     let mapped = phases.map { phase in
@@ -613,7 +723,7 @@ final class AudioCaptureController: NSObject, ObservableObject {
             meeting.onPeer = { [weak self] text, isFinal in
                 let name = meeting.peerStatus ?? "Extra"
                 let speaker: Speaker = source == .mic ? .you : .meeting
-                Task { @MainActor in
+                TypingPace.shared.deliver(coalesce: isFinal ? nil : "peer-\(speaker.rawValue)") {
                     guard let self else { return }
                     if isFinal {
                         self.commitLane(text, speaker: speaker, lane: name, clearDraft: false)
@@ -627,7 +737,7 @@ final class AudioCaptureController: NSObject, ObservableObject {
         }
         transcriber.onUpdate = { [weak self] text, isFinal, resultReceivedUptime in
             let span = (transcriber as? MeetingTranscriber)?.audioSpan
-            Task { @MainActor [weak self] in
+            TypingPace.shared.deliver(coalesce: isFinal ? nil : "update-\(source.rawValue)") { [weak self] in
                 guard let self else { return }
                 let mainStartedUptime = TranscriptionDiagnostics.shared.recordMainStart(
                     source: source,

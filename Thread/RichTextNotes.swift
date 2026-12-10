@@ -363,6 +363,33 @@ private final class EnhancePinView: NSView {
 /// A rich-text view whose formatting actions travel the responder chain, so the
 /// app's Format menu (and its ⌘ shortcuts) drive whichever notes view is focused.
 final class NotesTextView: NSTextView {
+    private let formatBar = SelectionFormatBar()
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            formatBar.hide()
+        } else {
+            formatBar.attach(self)
+        }
+    }
+
+    override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        // A caret move is every letter. The bar only cares about a finished selection.
+        let selected = ranges.contains { $0.rangeValue.length > 0 }
+        if selected, !stillSelecting {
+            formatBar.update()
+        } else if !selected {
+            formatBar.hide()
+        }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        formatBar.hide()
+        return resigned
+    }
 
     @objc func threadToggleBold(_ sender: Any?) { toggleTrait(.bold) }
     @objc func threadToggleItalic(_ sender: Any?) { toggleTrait(.italic) }
@@ -387,6 +414,8 @@ final class NotesTextView: NSTextView {
     @objc func threadHeading1(_ sender: Any?) { setHeading(1) }
     @objc func threadHeading2(_ sender: Any?) { setHeading(2) }
     @objc func threadBody(_ sender: Any?) { setHeading(0) }
+    @objc func threadBulletList(_ sender: Any?) { applyList(.bullet) }
+    @objc func threadNumberList(_ sender: Any?) { applyList(.number) }
 
     @objc func threadInsertLink(_ sender: Any?) {
         let range = selectedRange()
@@ -878,15 +907,350 @@ final class NotesTextView: NSTextView {
         }
         storage.endEditing()
         didChangeText()
+        formatBar.update()
+    }
+
+    /// The paragraph under the caret becomes a list, or leaves the list if it already is one.
+    private func applyList(_ kind: ListKind) {
+        guard let storage = textStorage else { return }
+        let ns = string as NSString
+        let paragraph = ns.paragraphRange(for: selectedRange())
+        let raw = trimTrailingNewline(ns.substring(with: paragraph))
+        let marker = MarkdownNotes.marker(for: kind, number: 1)
+        let replacement: String
+        if let info = MarkdownNotes.markerInfo(raw) {
+            let content = String(raw.dropFirst(info.length))
+            replacement = info.kind == kind ? content : marker + content
+        } else {
+            replacement = marker + raw
+        }
+        guard shouldChangeText(in: paragraph, replacementString: replacement) else { return }
+        let hadNewline = paragraph.length > (raw as NSString).length
+        let written = hadNewline ? replacement + "\n" : replacement
+        storage.replaceCharacters(in: paragraph, with: written)
+        let updated = string as NSString
+        let newParagraph = updated.paragraphRange(for: NSRange(location: paragraph.location, length: 0))
+        if MarkdownNotes.markerInfo(trimTrailingNewline(updated.substring(with: newParagraph))) != nil {
+            storage.addAttribute(.paragraphStyle, value: MarkdownNotes.listParagraphStyle(marker: marker), range: newParagraph)
+            storage.addAttribute(.font, value: MarkdownNotes.bodyFont(), range: newParagraph)
+        } else {
+            storage.addAttribute(.paragraphStyle, value: NSParagraphStyle.default, range: newParagraph)
+            resetTypingToBody()
+        }
+        setSelectedRange(NSRange(location: min(selectedRange().location, NSMaxRange(newParagraph)), length: 0))
+        didChangeText()
+        formatBar.update()
+    }
+}
+
+// MARK: - Selection format bar
+
+/// Sits beside a text selection. Buttons call the same actions as the Format menu.
+private final class SelectionFormatBar {
+    private weak var textView: NotesTextView?
+    private var panel: NSPanel?
+    private var row: NSStackView?
+    private var clickMonitor: Any?
+
+    deinit {
+        if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+        panel?.orderOut(nil)
+    }
+
+    func attach(_ textView: NotesTextView) {
+        self.textView = textView
+    }
+
+    func hide() {
+        stopWatchingClicks()
+        guard panel?.isVisible == true else { return }
+        panel?.orderOut(nil)
+    }
+
+    /// Closes the bar when a click lands outside the note and outside the bar.
+    private func watchClicks() {
+        guard clickMonitor == nil else { return }
+        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            self?.hideIfClickIsOutside(event)
+            return event
+        }
+    }
+
+    private func stopWatchingClicks() {
+        guard let clickMonitor else { return }
+        NSEvent.removeMonitor(clickMonitor)
+        self.clickMonitor = nil
+    }
+
+    private func hideIfClickIsOutside(_ event: NSEvent) {
+        guard let panel, panel.isVisible else { return }
+        let screenPoint = event.window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation
+        if panel.frame.contains(screenPoint) { return }
+        if let textView, event.window === textView.window {
+            let point = textView.convert(event.locationInWindow, from: nil)
+            if textView.bounds.contains(point) { return }
+        }
+        hide()
+    }
+
+    func update() {
+        guard let textView,
+              textView.window?.firstResponder === textView,
+              textView.selectedRange().length > 0 else {
+            hide()
+            return
+        }
+        let panel = ensurePanel()
+        refresh(for: textView)
+        let selection = textView.firstRect(forCharacterRange: textView.selectedRange(), actualRange: nil)
+        guard selection.width > 0 || selection.height > 0 else {
+            hide()
+            return
+        }
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let size = panel.frame.size
+        let above = selection.maxY + 6
+        let below = selection.minY - size.height - 6
+        var origin = NSPoint(x: selection.midX - size.width / 2, y: above)
+        if let window = textView.window {
+            let editorOnScreen = window.convertToScreen(textView.convert(textView.bounds, to: nil))
+            if origin.y + size.height > editorOnScreen.maxY - 2 {
+                origin.y = below
+            }
+        }
+        if let screen = textView.window?.screen ?? NSScreen.main {
+            let visible = screen.visibleFrame
+            origin.x = min(max(origin.x, visible.minX + 8), visible.maxX - size.width - 8)
+            if origin.y < visible.minY + 8 { origin.y = above }
+            if origin.y + size.height > visible.maxY - 8 { origin.y = below }
+        }
+        panel.setFrameOrigin(origin)
+        panel.orderFrontRegardless()
+        watchClicks()
+    }
+
+    private func ensurePanel() -> NSPanel {
+        if let panel { return panel }
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 2
+        row.edgeInsets = NSEdgeInsets(top: 4, left: 6, bottom: 4, right: 6)
+        self.row = row
+        addText("Text", action: #selector(NotesTextView.threadBody(_:)), width: 48)
+        addText("H1", action: #selector(NotesTextView.threadHeading1(_:)), width: 32)
+        addText("H2", action: #selector(NotesTextView.threadHeading2(_:)), width: 34)
+        addDivider()
+        addText("B", action: #selector(NotesTextView.threadToggleBold(_:)), width: 28, bold: true)
+        addText("I", action: #selector(NotesTextView.threadToggleItalic(_:)), width: 28, italic: true)
+        addSymbol("strikethrough", action: #selector(NotesTextView.threadToggleStrike(_:)), help: "Strikethrough")
+        addSymbol("link", action: #selector(NotesTextView.threadInsertLink(_:)), help: "Link")
+        addDivider()
+        addSymbol("list.bullet", action: #selector(NotesTextView.threadBulletList(_:)), help: "Bullet list")
+        addSymbol("list.number", action: #selector(NotesTextView.threadNumberList(_:)), help: "Numbered list")
+
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 40),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isFloatingPanel = true
+        panel.level = .statusBar
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let background = FormatBarBackground()
+        background.translatesAutoresizingMaskIntoConstraints = false
+        row.translatesAutoresizingMaskIntoConstraints = false
+        background.addSubview(row)
+        panel.contentView = background
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: background.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: background.trailingAnchor),
+            row.topAnchor.constraint(equalTo: background.topAnchor),
+            row.bottomAnchor.constraint(equalTo: background.bottomAnchor),
+        ])
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let fitted = row.fittingSize
+        panel.setContentSize(NSSize(width: fitted.width, height: max(36, fitted.height)))
+        self.panel = panel
+        return panel
+    }
+
+    private func addText(_ title: String, action: Selector, width: CGFloat, bold: Bool = false, italic: Bool = false) {
+        let button = makeButton(action: action)
+        button.title = title
+        button.font = NSFont.systemFont(ofSize: 13, weight: bold ? .semibold : .medium)
+        if italic, let font = button.font {
+            let descriptor = font.fontDescriptor.withSymbolicTraits(.italic)
+            button.font = NSFont(descriptor: descriptor, size: 15) ?? font
+        }
+        button.widthAnchor.constraint(equalToConstant: width).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        row?.addArrangedSubview(button)
+    }
+
+    private func addSymbol(_ name: String, action: Selector, help: String) {
+        let button = makeButton(action: action)
+        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+        button.image = NSImage(systemSymbolName: name, accessibilityDescription: help)?
+            .withSymbolConfiguration(config)
+        button.imagePosition = .imageOnly
+        button.imageScaling = .scaleNone
+        button.toolTip = help
+        button.setAccessibilityLabel(help)
+        button.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        row?.addArrangedSubview(button)
+    }
+
+    private func makeButton(action: Selector) -> FormatBarButton {
+        let button = FormatBarButton()
+        button.target = textView
+        button.action = action
+        button.setButtonType(.momentaryChange)
+        button.isBordered = false
+        button.bezelStyle = .inline
+        button.focusRingType = .none
+        button.imagePosition = .noImage
+        button.identifier = NSUserInterfaceItemIdentifier(NSStringFromSelector(action))
+        button.contentTintColor = .labelColor
+        return button
+    }
+
+    private func addDivider() {
+        if let previous = row?.arrangedSubviews.last {
+            row?.setCustomSpacing(6, after: previous)
+        }
+        let rule = NSBox()
+        rule.boxType = .separator
+        rule.widthAnchor.constraint(equalToConstant: 1).isActive = true
+        rule.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        row?.addArrangedSubview(rule)
+        row?.setCustomSpacing(6, after: rule)
+    }
+
+    private func refresh(for textView: NotesTextView) {
+        let range = textView.selectedRange()
+        guard let storage = textView.textStorage, range.location < storage.length else { return }
+        let index = min(range.location, storage.length - 1)
+        let font = (storage.attribute(.font, at: index, effectiveRange: nil) as? NSFont) ?? MarkdownNotes.bodyFont()
+        let traits = font.fontDescriptor.symbolicTraits
+        let strike = ((storage.attribute(.strikethroughStyle, at: index, effectiveRange: nil) as? Int) ?? 0) != 0
+        let heading = (storage.attribute(.threadHeading, at: index, effectiveRange: nil) as? Int) ?? 0
+        let ns = textView.string as NSString
+        let paragraph = ns.paragraphRange(for: range)
+        let line = ns.substring(with: paragraph)
+        let list = MarkdownNotes.markerInfo(line.replacingOccurrences(of: "\n", with: ""))
+        for case let button as FormatBarButton in row?.arrangedSubviews ?? [] {
+            guard let id = button.identifier?.rawValue else { continue }
+            let on: Bool
+            switch id {
+            case NSStringFromSelector(#selector(NotesTextView.threadBody(_:))): on = heading == 0 && list == nil
+            case NSStringFromSelector(#selector(NotesTextView.threadHeading1(_:))): on = heading == 1
+            case NSStringFromSelector(#selector(NotesTextView.threadHeading2(_:))): on = heading == 2
+            case NSStringFromSelector(#selector(NotesTextView.threadToggleBold(_:))): on = traits.contains(.bold)
+            case NSStringFromSelector(#selector(NotesTextView.threadToggleItalic(_:))): on = traits.contains(.italic)
+            case NSStringFromSelector(#selector(NotesTextView.threadToggleStrike(_:))): on = strike
+            case NSStringFromSelector(#selector(NotesTextView.threadBulletList(_:))): on = list?.kind == .bullet
+            case NSStringFromSelector(#selector(NotesTextView.threadNumberList(_:))): on = list?.kind == .number
+            default: on = false
+            }
+            button.isOn = on
+            if button.image == nil {
+                button.contentTintColor = on ? .labelColor : .secondaryLabelColor
+            } else {
+                button.contentTintColor = .labelColor
+            }
+        }
+    }
+}
+
+/// White capsule in the light appearance, a dark capsule otherwise.
+private final class FormatBarBackground: NSView {
+    override var isOpaque: Bool { false }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let fill = dark ? NSColor(white: 0.2, alpha: 0.96) : NSColor.white
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 10, yRadius: 10)
+        fill.setFill()
+        path.fill()
+        let stroke = dark ? NSColor.white.withAlphaComponent(0.05) : NSColor.black.withAlphaComponent(0.035)
+        stroke.setStroke()
+        path.lineWidth = 0.5
+        path.stroke()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+}
+
+private final class FormatBarButton: NSButton {
+    var isOn = false {
+        didSet { needsDisplay = true }
+    }
+
+    override var acceptsFirstResponder: Bool { false }
+
+    override func mouseDown(with event: NSEvent) {
+        sendAction(action, to: target)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if isOn {
+            let pill = bounds.insetBy(dx: 1, dy: 2)
+            NSColor.controlAccentColor.withAlphaComponent(0.18).setFill()
+            NSBezierPath(roundedRect: pill, xRadius: 6, yRadius: 6).fill()
+        }
+        super.draw(dirtyRect)
+    }
+}
+
+/// The note page keeps this scroll view's size. Letters grow the document inside it.
+private final class NotesScrollView: NSScrollView {
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+    }
+
+    override func invalidateIntrinsicContentSize() {}
+}
+
+/// The note editor, watching only the note text. A keystroke does not redraw the window.
+struct ObservedNoteEditor: View {
+    @ObservedObject var buffer: NoteBuffer
+    var autofocus: Bool = false
+    var onEnhanceBlock: ((_ block: String, _ onPartial: @escaping (String) -> Void) async -> String?)?
+    var bottomInset: CGFloat = 0
+    var onEdit: (String) -> Void = { _ in }
+
+    var body: some View {
+        RichTextEditor(buffer: buffer,
+                       autofocus: autofocus,
+                       onEnhanceBlock: onEnhanceBlock,
+                       bottomInset: bottomInset)
+            .onChange(of: buffer.markdown) { _, value in onEdit(value) }
     }
 }
 
 // MARK: - SwiftUI wrapper
 
-/// A Markdown-backed rich text editor. Binds to a Markdown string; edits are
-/// serialized back to Markdown on change.
+/// A Markdown-backed rich text editor. The text view shows each letter immediately.
+/// Markdown is published after a pause, and whenever the note is saved.
 struct RichTextEditor: NSViewRepresentable {
-    @Binding var markdown: String
+    var buffer: NoteBuffer
     /// When true, grab keyboard focus once the view is in a window and place the
     /// caret at the end (used when a new note promotes into the saved view).
     var autofocus: Bool = false
@@ -902,12 +1266,26 @@ struct RichTextEditor: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
+    /// The page offers a size. The text scrolls inside it, so a letter does not
+    /// measure the title, template, or ask field again.
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        guard proposal.width != nil || proposal.height != nil else { return nil }
+        return CGSize(
+            width: proposal.width ?? nsView.bounds.width,
+            height: proposal.height ?? nsView.bounds.height
+        )
+    }
+
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+        let scroll = NotesScrollView()
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
         scroll.automaticallyAdjustsContentInsets = false
+        scroll.setContentHuggingPriority(.init(1), for: .horizontal)
+        scroll.setContentHuggingPriority(.init(1), for: .vertical)
+        scroll.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        scroll.setContentCompressionResistancePriority(.init(1), for: .vertical)
         // The letters use this inset. A scroll-view content inset does not move them.
         // Width 20 matches the title's trailing margin. The saved note adds the rest
         // of the 24pt leading margin around the editor.
@@ -918,6 +1296,7 @@ struct RichTextEditor: NSViewRepresentable {
         textView.isRichText = true
         textView.allowsUndo = true
         textView.isEditable = true
+        textView.writingToolsBehavior = .none
         textView.drawsBackground = false
         textView.font = MarkdownNotes.bodyFont()
         textView.textColor = .labelColor
@@ -932,16 +1311,17 @@ struct RichTextEditor: NSViewRepresentable {
                                      .foregroundColor: NSColor.labelColor]
 
         context.coordinator.isApplying = true
-        textView.textStorage?.setAttributedString(MarkdownNotes.cachedAttributed(markdown)
+        textView.textStorage?.setAttributedString(MarkdownNotes.cachedAttributed(buffer.markdown)
                                                     ?? NSAttributedString())
         context.coordinator.isApplying = false
         textView.enhanceProvider = onEnhanceBlock
-        context.coordinator.lastMarkdown = markdown
+        context.coordinator.lastMarkdown = buffer.markdown
         context.coordinator.textView = textView
+        context.coordinator.installPull()
 
         scroll.documentView = textView
-        if MarkdownNotes.cachedAttributed(markdown) == nil {
-            Self.replaceText(markdown, in: textView, coordinator: context.coordinator)
+        if MarkdownNotes.cachedAttributed(buffer.markdown) == nil {
+            Self.replaceText(buffer.markdown, in: textView, coordinator: context.coordinator)
         }
 
         if autofocus {
@@ -970,6 +1350,7 @@ struct RichTextEditor: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self
         if scroll.contentInsets.bottom != bottomInset || scroll.contentInsets.left != 0 {
             scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: bottomInset, right: 0)
         }
@@ -983,12 +1364,18 @@ struct RichTextEditor: NSViewRepresentable {
         textView.enhanceProvider = onEnhanceBlock
         // Only reset when the model changed from the outside (e.g. switching
         // sessions), never from our own keystrokes — that would fight the cursor.
-        guard markdown != context.coordinator.lastMarkdown else { return }
+        guard buffer.markdown != context.coordinator.lastMarkdown else { return }
+        context.coordinator.cancelPublish()
         // An external change (e.g. switching notes) supersedes any in-flight
         // block enhance; abandon it cleanly before replacing the content.
         if textView.isEnhancingBlock { textView.cancelEnhance() }
-        context.coordinator.lastMarkdown = markdown
-        Self.replaceText(markdown, in: textView, coordinator: context.coordinator)
+        context.coordinator.lastMarkdown = buffer.markdown
+        Self.replaceText(buffer.markdown, in: textView, coordinator: context.coordinator)
+    }
+
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+        coordinator.publishNow()
+        coordinator.uninstallPull()
     }
 
     /// Styled text is built off the click, and reused when the note is opened again.
@@ -1020,27 +1407,75 @@ struct RichTextEditor: NSViewRepresentable {
         textView.enclosingScrollView?.contentView.scroll(to: .zero)
     }
 
+    @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
-        let parent: RichTextEditor
+        var parent: RichTextEditor
         weak var textView: NotesTextView?
         var lastMarkdown = ""
         var pendingFocus = false
         var applyGeneration = 0
         var isApplying = false
+        private var publishWork: DispatchWorkItem?
 
         init(_ parent: RichTextEditor) { self.parent = parent }
+
+        func installPull() {
+            let owner = ObjectIdentifier(self)
+            parent.buffer.pullOwner = owner
+            parent.buffer.pull = { [weak self] in
+                self?.publishNow() ?? ""
+            }
+        }
+
+        func uninstallPull() {
+            let owner = ObjectIdentifier(self)
+            guard parent.buffer.pullOwner == owner else { return }
+            parent.buffer.pull = nil
+            parent.buffer.pullOwner = nil
+        }
 
         func textDidChange(_ notification: Notification) {
             if isApplying { return }
             applyGeneration += 1
-            guard let textView, let storage = textView.textStorage else { return }
-            // While a block is streaming, the storage holds greyed, half-finished
-            // text — don't push it to the binding or persist it. The final commit
-            // fires one more textDidChange with the finished result.
-            guard !textView.isEnhancingBlock else { return }
+            guard let textView, !textView.isEnhancingBlock else { return }
+            // The letter is already on screen. Meeting updates wait out this burst.
+            TypingPace.shared.noteKeystroke()
+            // The saved form waits until typing has been still for a while.
+            // Leaving the note publishes immediately.
+            schedulePublish()
+        }
+
+        func textDidEndEditing(_ notification: Notification) {
+            publishNow()
+        }
+
+        func cancelPublish() {
+            publishWork?.cancel()
+            publishWork = nil
+        }
+
+        private func schedulePublish() {
+            cancelPublish()
+            let work = DispatchWorkItem { [weak self] in
+                self?.publishNow()
+            }
+            publishWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: work)
+        }
+
+        /// Walks the note once and publishes it. Sets `lastMarkdown` first so the
+        /// editor does not reload the text and move the caret.
+        @discardableResult
+        func publishNow() -> String {
+            cancelPublish()
+            guard let textView, let storage = textView.textStorage, !textView.isEnhancingBlock else {
+                return lastMarkdown
+            }
             let md = MarkdownNotes.markdown(from: storage)
+            guard md != lastMarkdown else { return md }
             lastMarkdown = md
-            parent.markdown = md
+            parent.buffer.markdown = md
+            return md
         }
     }
 }
