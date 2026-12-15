@@ -128,6 +128,10 @@ struct TaskItem: Identifiable, Hashable {
     var id = UUID()
     var text: String
     var done: Bool
+    /// Stable id for a personal task created in Thread Dev. Nil for a checkbox
+    /// that was typed or extracted the usual way. Round-tripped in the task line
+    /// so a reload still points at the same record.
+    var personalID: UUID? = nil
 }
 
 /// Asks the model to rewrite a series note from the meetings underneath it.
@@ -602,13 +606,24 @@ final class SessionStore: ObservableObject {
                                      notes: notes,
                                      start: start,
                                      end: end)
-        if FileManager.default.fileExists(atPath: url.path) {
+        var existingTasks = ""
+        if FileManager.default.fileExists(atPath: url.path),
+           let text = try? String(contentsOf: url, encoding: .utf8) {
+            // A task added while the call is still going lives in this file.
+            // Autosave and the final save rewrite the transcript, and must not
+            // drop that checklist.
+            existingTasks = Self.components(of: text).tasks
             let preserved = Self.headerByPreservingNotesMeta("", fromFileAt: url)
             if !preserved.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 markdown = Self.insertingHeaderComment(preserved, in: markdown)
             }
         } else if let comment = Self.languagesComment(NoteLanguages.lastUsed()) {
             markdown = Self.insertingHeaderComment(comment, in: markdown)
+        }
+        if !existingTasks.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let built = Self.components(of: markdown)
+            markdown = Self.composeSections(header: built.header, notes: built.notes,
+                                            tasks: existingTasks, transcript: built.transcript)
         }
         do {
             try markdown.data(using: .utf8)?.write(to: url, options: .atomic)
@@ -1422,7 +1437,9 @@ final class SessionStore: ObservableObject {
     @discardableResult
     func upsertSeriesNote(title: String, in folder: URL, members: [URL]) -> URL? {
         let url = seriesFileURL(title: title, in: folder)
-        let taskText = Self.tasksMarkdown(aggregatedTasks(members))
+        // Tasks stay on the meeting where they were born. The series note is
+        // the summary only, so it does not get a second checklist.
+        let taskText = ""
         if FileManager.default.fileExists(atPath: url.path) {
             if let text = try? String(contentsOf: url, encoding: .utf8) {
                 let parts = Self.components(of: text)
@@ -1479,26 +1496,6 @@ final class SessionStore: ObservableObject {
         return blocks.map { when, body in
             "Meeting \(when.formatted(date: .abbreviated, time: .shortened))\n\(body)"
         }.joined(separator: "\n\n")
-    }
-
-    private func aggregatedTasks(_ urls: [URL]) -> [TaskItem] {
-        var seen: [String: TaskItem] = [:]
-        var order: [String] = []
-        for url in urls {
-            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
-            for task in Self.parseTasks(Self.components(of: text).tasks) {
-                let key = task.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                guard !key.isEmpty else { continue }
-                if var existing = seen[key] {
-                    if task.done { existing.done = true }
-                    seen[key] = existing
-                } else {
-                    seen[key] = task
-                    order.append(key)
-                }
-            }
-        }
-        return order.compactMap { seen[$0] }
     }
 
     private func refreshSeriesNote(touched url: URL) {
@@ -1602,7 +1599,12 @@ final class SessionStore: ObservableObject {
                   m.numberOfRanges == 3 else { continue }
             let mark = ns.substring(with: m.range(at: 1)).lowercased()
             let body = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces)
-            if !body.isEmpty, !isPromptLeak(body) { out.append(TaskItem(text: body, done: mark == "x")) }
+            let (text, personalID) = Self.personalMarker(in: body)
+            if !text.isEmpty, !isPromptLeak(text) {
+                var item = TaskItem(text: text, done: mark == "x")
+                item.personalID = personalID
+                out.append(item)
+            }
         }
         return out
     }
@@ -1615,8 +1617,29 @@ final class SessionStore: ObservableObject {
             || (lower.contains("```") && lower.contains("json"))
     }
 
+    /// Hidden marker that ties a checkbox line to a personal task record.
+    nonisolated static func personalMarker(in body: String) -> (String, UUID?) {
+        let pattern = #"<!--\s*thread-task:\s*([0-9A-Fa-f-]{36})\s*-->"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return (body, nil) }
+        let ns = body as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        guard let match = regex.firstMatch(in: body, range: range), match.numberOfRanges == 2,
+              let id = UUID(uuidString: ns.substring(with: match.range(at: 1))) else {
+            return (body, nil)
+        }
+        let stripped = ns.replacingCharacters(in: match.range, with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (stripped, id)
+    }
+
     nonisolated static func tasksMarkdown(_ tasks: [TaskItem]) -> String {
-        tasks.map { "- [\($0.done ? "x" : " ")] \($0.text)" }.joined(separator: "\n")
+        tasks.map { item in
+            var line = "- [\(item.done ? "x" : " ")] \(item.text)"
+            if let id = item.personalID {
+                line += " <!-- thread-task:\(id.uuidString) -->"
+            }
+            return line
+        }.joined(separator: "\n")
     }
 
     /// Splits an enhanced-notes Markdown blob into the prose (everything except

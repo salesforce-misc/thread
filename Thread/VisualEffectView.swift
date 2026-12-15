@@ -31,6 +31,8 @@ enum AppEnvironment {
 
 enum AppSettings {
     static let yourNamesKey = "yourNames"
+    /// Thread Dev. Off until the user opts in on the Tasks settings tab.
+    static let personalTasksEnabledKey = "personalTasks.enabled"
     static let selectedEnhanceTemplateKey = "selectedEnhanceTemplate"
     static let sessionNamingTemplateKey = "sessionNamingTemplate"
     static let defaultSessionNamingTemplate = "Session {date} {time}"

@@ -1141,6 +1141,7 @@ final class AskEngine: ObservableObject {
     /// caller can render the notes filling in live; the final string is returned.
     func enhance(notes: String, transcript: String,
                  customInstructions: String? = nil,
+                 extractTasks: Bool = true,
                  onPartial: @MainActor @escaping (String) -> Void = { _ in }) async -> EnhanceResult? {
         guard isAvailable else { return nil }
 
@@ -1179,12 +1180,19 @@ final class AskEngine: ObservableObject {
         let notesOutput = last.trimmingCharacters(in: .whitespacesAndNewlines)
         // Never let a task-only/empty model response erase the user's notes.
         guard !notesOutput.isEmpty else { return nil }
-        let actionItems = await Self.extractActionItems(
-            notes: anchors,
-            transcript: context.text,
-            groundingText: body,
-            names: names
-        )
+        let actionItems: [String]?
+        if extractTasks {
+            actionItems = await Self.extractActionItems(
+                notes: anchors,
+                transcript: context.text,
+                groundingText: body,
+                names: names
+            )
+        } else {
+            // Personal tasks reads the raw transcript itself. Skip the shared
+            // extractor so other people's follow-ups are not added as well.
+            actionItems = []
+        }
         return EnhanceResult(notesMarkdown: notesOutput, actionItems: actionItems)
     }
 

@@ -12,6 +12,7 @@
 		34EFF290E7DE90D03C304A6D /* OpenAITranscription.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF1FA54C43F2BCFD88B9B212 /* OpenAITranscription.swift */; };
 		365E2768224C71A8E3CD7B6C /* SpeakerVisionMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE6FE5B2352353CAD96D0390 /* SpeakerVisionMonitor.swift */; };
 		3852E8124C309D44401A5BCC /* ThreadApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = D208D015765D65C9C34BB8E4 /* ThreadApp.swift */; };
+		42C65DFC72DA64447A0612E3 /* PersonalTasks.swift in Sources */ = {isa = PBXBuildFile; fileRef = E26388FFED0B151BC232CF6A /* PersonalTasks.swift */; };
 		45F812C07E91354915A941C8 /* NotesChecklistWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F61C6848AD82A7236AE7DA7B /* NotesChecklistWriter.swift */; };
 		486B2B583D9C42FD589023E8 /* SlackMCP.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5999634D83E2037312F0886 /* SlackMCP.swift */; };
 		4B0DB6025435A3057E9D5741 /* SpeechLocaleResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA275F792B7DA3304CCC3147 /* SpeechLocaleResolver.swift */; };
@@ -80,6 +81,7 @@
 		DB754C2DAFC6BD76B3EC0D40 /* THIRD-PARTY-NOTICES.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = "THIRD-PARTY-NOTICES.md"; sourceTree = "<group>"; };
 		DD70667AD50EF45C061320C1 /* MeetingDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingDetector.swift; sourceTree = "<group>"; };
 		DE6FE5B2352353CAD96D0390 /* SpeakerVisionMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeakerVisionMonitor.swift; sourceTree = "<group>"; };
+		E26388FFED0B151BC232CF6A /* PersonalTasks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalTasks.swift; sourceTree = "<group>"; };
 		E741243A58F98CAA9FBA76C3 /* OpenAIChat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenAIChat.swift; sourceTree = "<group>"; };
 		F5999634D83E2037312F0886 /* SlackMCP.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SlackMCP.swift; sourceTree = "<group>"; };
 		F61C6848AD82A7236AE7DA7B /* NotesChecklistWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotesChecklistWriter.swift; sourceTree = "<group>"; };
@@ -125,6 +127,7 @@
 				74F80A037670DF35EEEAB21F /* OnboardingFlow.swift */,
 				E741243A58F98CAA9FBA76C3 /* OpenAIChat.swift */,
 				AF1FA54C43F2BCFD88B9B212 /* OpenAITranscription.swift */,
+				E26388FFED0B151BC232CF6A /* PersonalTasks.swift */,
 				51307C330BFB633E0532705D /* RichTextNotes.swift */,
 				F9EFF1428E6521EC06E64C86 /* Search.swift */,
 				B8F918EB937704BF744CA122 /* SessionStore.swift */,
@@ -257,6 +260,7 @@
 				D44F35C44E65E6F656DAED68 /* OnboardingFlow.swift in Sources */,
 				E43BF9AB58B34334A3D551B7 /* OpenAIChat.swift in Sources */,
 				34EFF290E7DE90D03C304A6D /* OpenAITranscription.swift in Sources */,
+				42C65DFC72DA64447A0612E3 /* PersonalTasks.swift in Sources */,
 				E831CCA1462E03E0E3FAAB9F /* RichTextNotes.swift in Sources */,
 				D1592D65FD2F4C754E5539A1 /* Search.swift in Sources */,
 				FE2C1AC9E026FC6586FCACA3 /* SessionStore.swift in Sources */,
@@ -308,7 +312,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 125;
+				CURRENT_PROJECT_VERSION = 126;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -328,7 +332,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 1.0.25;
+				MARKETING_VERSION = 1.0.26;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -374,7 +378,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 125;
+				CURRENT_PROJECT_VERSION = 126;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -388,7 +392,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 1.0.25;
+				MARKETING_VERSION = 1.0.26;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -419,7 +423,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.thread.app.dev;
 				PRODUCT_NAME = "Thread Dev";
 				SDKROOT = macosx;
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG THREAD_DEV";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_STRICT_CONCURRENCY = minimal;
 			};
 			name = Debug;

@@ -1311,8 +1311,7 @@ struct RichTextEditor: NSViewRepresentable {
                                      .foregroundColor: NSColor.labelColor]
 
         context.coordinator.isApplying = true
-        textView.textStorage?.setAttributedString(MarkdownNotes.cachedAttributed(buffer.markdown)
-                                                    ?? NSAttributedString())
+        textView.textStorage?.setAttributedString(MarkdownNotes.attributed(from: buffer.markdown))
         context.coordinator.isApplying = false
         textView.enhanceProvider = onEnhanceBlock
         context.coordinator.lastMarkdown = buffer.markdown
@@ -1320,9 +1319,6 @@ struct RichTextEditor: NSViewRepresentable {
         context.coordinator.installPull()
 
         scroll.documentView = textView
-        if MarkdownNotes.cachedAttributed(buffer.markdown) == nil {
-            Self.replaceText(buffer.markdown, in: textView, coordinator: context.coordinator)
-        }
 
         if autofocus {
             context.coordinator.pendingFocus = true
@@ -1378,23 +1374,11 @@ struct RichTextEditor: NSViewRepresentable {
         coordinator.uninstallPull()
     }
 
-    /// Styled text is built off the click, and reused when the note is opened again.
-    /// A newer click or a keystroke drops a render that is still in flight.
+    /// Draws the note before the click returns, so the previous summary cannot
+    /// stay on screen while a background render catches up.
     private static func replaceText(_ markdown: String, in textView: NSTextView, coordinator: Coordinator) {
         coordinator.applyGeneration += 1
-        let generation = coordinator.applyGeneration
-        if let cached = MarkdownNotes.cachedAttributed(markdown) {
-            assign(cached, to: textView, coordinator: coordinator)
-            return
-        }
-        assign(NSAttributedString(), to: textView, coordinator: coordinator)
-        Task.detached(priority: .userInitiated) {
-            let rendered = MarkdownNotes.attributed(from: markdown)
-            await MainActor.run {
-                guard coordinator.applyGeneration == generation else { return }
-                assign(rendered, to: textView, coordinator: coordinator)
-            }
-        }
+        assign(MarkdownNotes.attributed(from: markdown), to: textView, coordinator: coordinator)
     }
 
     /// Programmatic replaces must not round-trip through the editor's change

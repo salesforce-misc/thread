@@ -29,6 +29,8 @@ struct ThreadSettings: View {
                 .tabItem { Label("Keys", systemImage: "key") }
             ContextSettingsPane()
                 .tabItem { Label("Context", systemImage: "person.text.rectangle") }
+            TasksSettingsPane()
+                .tabItem { Label("Tasks", systemImage: "checklist") }
             StorageSettingsPane()
                 .tabItem { Label("Integration", systemImage: "puzzlepiece.extension") }
         }
@@ -224,6 +226,78 @@ struct NotificationShapePreview: View {
                     .glassEffect(AppAppearance.glass(), in: shape)
                     .overlay { shape.stroke(Color.primary.opacity(0.12), lineWidth: 0.5) }
             }
+    }
+}
+
+private struct TasksSettingsPane: View {
+    @AppStorage(AppSettings.personalTasksEnabledKey) private var enabled = false
+    @AppStorage(AppSettings.yourNamesKey) private var yourNames = ""
+    @ObservedObject private var library = PersonalTaskLibrary.shared
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Automatically identify personal tasks", isOn: $enabled)
+                TextField("Your names", text: $yourNames, prompt: Text("James, James Barker, Jim"))
+                Text("Names people may use for you. A line counts as yours when the speaker is You or one of these names, matched in full. After a meeting, Thread adds a task only when you commit to it, or someone asks you.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            Section("Task instruction") {
+                TextEditor(text: $library.instruction)
+                    .font(.system(size: 12))
+                    .frame(minHeight: 180)
+                    .onChange(of: library.instruction) { _, _ in library.save() }
+                HStack {
+                    Button(library.updatingInstruction ? "Updating…" : "Update prompt") {
+                        library.updatePrompt()
+                    }
+                    .disabled(library.updatingInstruction)
+                    Spacer()
+                    if library.updateFailed {
+                        Text("Used the insights as written.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text("This is what the task step reads. Update prompt rewrites it from the default rules plus the insights below.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            Section("Insights") {
+                if library.insights.isEmpty {
+                    Text("A task you add or remove becomes an insight here. Update prompt applies the list.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(library.insights) { insight in
+                        HStack(alignment: .top, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(insight.text)
+                                    .font(.system(size: 12))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text(insight.action == .removed ? "Removed · \(insight.title)" : "Added · \(insight.title)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            Button {
+                                library.removeInsight(insight.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Delete insight")
+                        }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onChange(of: enabled) { _, on in
+            if on { library.seedInstructionIfEmpty() }
+        }
     }
 }
 

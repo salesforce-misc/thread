@@ -319,6 +319,10 @@ final class MeetingDetector: ObservableObject {
     private var leftPageURL: String?
     /// The room we followed, kept after End so closing the tab can prompt again.
     private var sessionCode: String?
+    /// Room a live recording still belongs to after the tab drops its room
+    /// link (Meet home, between End and the next call). A different code ends
+    /// that note. The same code is a rejoin and does not.
+    private var heldRecordingCode: String?
     /// When the room link first disappeared. Join navigates for a moment;
     /// that gap is not the end of the meeting.
     private var missingSince: Date?
@@ -546,15 +550,20 @@ final class MeetingDetector: ObservableObject {
     /// that is no longer open is thrown away.
     private func startLeftCheckIfNeeded(tabs: [TabInfo], code: String?) {
         guard !leftCheckRunning else { return }
-        switch MeetPageButton.latest() {
-        case .present:
-            // The mute read still sees the button. Don't ask Chrome again.
-            if leftAnswerCode == code { leftAnswerIsLeft = false }
-            return
-        case .missing:
-            break
-        case nil:
-            return
+        // A live recording still reads the page. Leaving often keeps a mute
+        // button on screen, and that used to skip "You left the meeting".
+        let readWhileLive = recordingIsActive()
+        if !readWhileLive {
+            switch MeetPageButton.latest() {
+            case .present:
+                // The mute read still sees the button. Don't ask Chrome again.
+                if leftAnswerCode == code { leftAnswerIsLeft = false }
+                return
+            case .missing:
+                break
+            case nil:
+                return
+            }
         }
         leftCheckRunning = true
         let asked = code
@@ -650,6 +659,9 @@ final class MeetingDetector: ObservableObject {
             }
             let title = detected?.title ?? "Google Meet"
             let code = sessionCode ?? detected?.code ?? trackedCode ?? "closed"
+            if recordingIsActive(), code != "closed" {
+                heldRecordingCode = code
+            }
             detected = nil
             leftPageURL = nil
             sessionCode = nil
@@ -774,6 +786,13 @@ final class MeetingDetector: ObservableObject {
 
     /// First sight of a room, or a different room code in the same Chrome session.
     private func noteRoom(code: String, title: String) {
+        if sessionCode == nil, let held = heldRecordingCode {
+            if recordingIsActive() {
+                sessionCode = held
+            } else {
+                heldRecordingCode = nil
+            }
+        }
         let previousSession = sessionCode
         if sessionCode == nil { sessionCode = code }
         if trackedCode == nil {
@@ -782,6 +801,14 @@ final class MeetingDetector: ObservableObject {
             trackedCode = code
             if !suppressedDetect(code, switching: switching) {
                 offer(.detected, key: "detected-\(code)")
+            }
+            if switching {
+                sessionCode = code
+                heldRecordingCode = code
+            } else if previousSession == code, notchPrompt == .ended {
+                // Same room came back after the gap. The note is still this call.
+                notchPrompt = nil
+                clearEndPromptID &+= 1
             }
         } else if trackedCode != code {
             trackedCode = code
@@ -794,6 +821,7 @@ final class MeetingDetector: ObservableObject {
             if !suppressedDetect(code, switching: true) {
                 offer(.detected, key: "detected-\(code)")
             }
+            heldRecordingCode = code
         }
         _ = title
     }

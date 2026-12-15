@@ -711,11 +711,12 @@ struct ContentView: View {
             guard !entries.isEmpty else { return }
             let transcript = glossary.correctMeeting(Self.spokenTranscript(entries), extraLanguageIDs: extras)
             let templateInstructions = selectedEnhanceTemplate?.instructions
+            let keptTasks = store.loadTasks(url)
             Task { @MainActor in
                 await self.summarizeStoppedNote(url: url,
                                                 notes: notes,
                                                 transcript: transcript,
-                                                existingTasks: [],
+                                                existingTasks: keptTasks,
                                                 template: templateInstructions,
                                                 allowCanvas: true)
             }
@@ -755,18 +756,30 @@ struct ContentView: View {
                                       existingTasks: [TaskItem], template: String?,
                                       allowCanvas: Bool) async {
         isEnhancing = true
+        let personal = UserDefaults.standard.bool(forKey: AppSettings.personalTasksEnabledKey)
         let enhanced = await engine.enhance(
             notes: notes,
             transcript: transcript,
-            customInstructions: template
+            customInstructions: template,
+            extractTasks: !personal
         )
         isEnhancing = false
         guard let enhanced else { return }
         let split = SessionStore.splitActionItems(from: enhanced.notesMarkdown)
-        let merged = SessionStore.mergeTasks(
-            new: split.tasks + (enhanced.actionItems ?? []),
-            existing: existingTasks
-        )
+        let merged: [TaskItem]
+        if personal {
+            merged = await PersonalTaskLibrary.shared.checklist(
+                existing: existingTasks,
+                transcript: transcript,
+                noteURL: url,
+                store: store
+            )
+        } else {
+            merged = SessionStore.mergeTasks(
+                new: split.tasks + (enhanced.actionItems ?? []),
+                existing: existingTasks
+            )
+        }
         store.saveNotesAndTasks(url, notes: split.notes, tasks: merged)
         NotificationCenter.default.post(name: .threadTasksDidChange, object: url)
         let title = url.deletingPathExtension().lastPathComponent
@@ -4968,6 +4981,9 @@ private struct AIPanel: View {
         else { return }
         card.notes[noteIndex].tasks[taskIndex].done.toggle()
         messages[index].tasks = card
+        PersonalTaskLibrary.shared.setDone(card.notes[noteIndex].tasks[taskIndex].done,
+                                           task: card.notes[noteIndex].tasks[taskIndex],
+                                           in: url)
         store.saveTasks(url, tasks: card.notes[noteIndex].tasks)
         NotificationCenter.default.post(name: .threadTasksDidChange, object: url)
     }
@@ -5613,21 +5629,24 @@ private struct AllTasksView: View {
             .help("Open note")
 
             ForEach(note.tasks) { task in
-                Button { toggle(note.url, task) } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 9) {
-                        Image(systemName: task.done ? "checkmark.circle.fill" : "circle")
-                            .font(.system(size: 15))
-                            .foregroundStyle(task.done ? Color.accentColor : Color.secondary)
-                        Text(Self.rendered(task.text))
-                            .font(.body)
-                            .strikethrough(task.done, color: .secondary)
-                            .foregroundStyle(task.done ? .secondary : .primary)
-                            .multilineTextAlignment(.leading)
-                        Spacer(minLength: 0)
+                HStack(alignment: .firstTextBaseline, spacing: 9) {
+                    Button { toggle(note.url, task) } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 9) {
+                            Image(systemName: task.done ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 15))
+                                .foregroundStyle(task.done ? Color.accentColor : Color.secondary)
+                            Text(Self.rendered(task.text))
+                                .font(.body)
+                                .strikethrough(task.done, color: .secondary)
+                                .foregroundStyle(task.done ? .secondary : .primary)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: 0)
+                        }
+                        .contentShape(Rectangle())
                     }
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    PersonalTaskInfoButton(note: note.url, task: task)
                 }
-                .buttonStyle(.plain)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -5655,6 +5674,9 @@ private struct AllTasksView: View {
               let ti = folders[fi].notes[ni].tasks.firstIndex(where: { $0.id == task.id })
         else { return }
         folders[fi].notes[ni].tasks[ti].done.toggle()
+        PersonalTaskLibrary.shared.setDone(folders[fi].notes[ni].tasks[ti].done,
+                                           task: folders[fi].notes[ni].tasks[ti],
+                                           in: url)
         store.saveTasks(url, tasks: folders[fi].notes[ni].tasks)
         NotificationCenter.default.post(name: .threadTasksDidChange, object: url)
     }
@@ -7036,8 +7058,8 @@ private struct NoteTasksPanel: View {
             VStack(spacing: 8) {
                 ForEach(tasks) { row($0) }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 4)
         }
     }
 
@@ -7063,10 +7085,10 @@ private struct NoteTasksPanel: View {
             Button { toggle(task) } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 9) {
                     Image(systemName: task.done ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 14))
+                        .font(.system(size: 15))
                         .foregroundStyle(task.done ? Color.accentColor : Color.secondary)
                     Text(Self.rendered(task.text))
-                        .font(.system(size: 12))
+                        .font(.body)
                         .strikethrough(task.done, color: .secondary)
                         .foregroundStyle(task.done ? .secondary : .primary)
                         .multilineTextAlignment(.leading)
@@ -7075,6 +7097,7 @@ private struct NoteTasksPanel: View {
             }
             .buttonStyle(.plain)
             Spacer(minLength: 4)
+            PersonalTaskInfoButton(note: url, task: task)
             Button { remove(task) } label: {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 12))
@@ -7085,9 +7108,6 @@ private struct NoteTasksPanel: View {
             .accessibilityLabel("Delete task")
             .help("Delete task")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 12))
         .onHover { hovered = $0 ? task.id : (hovered == task.id ? nil : hovered) }
     }
 
@@ -7108,10 +7128,12 @@ private struct NoteTasksPanel: View {
     private func toggle(_ task: TaskItem) {
         guard let i = tasks.firstIndex(where: { $0.id == task.id }) else { return }
         tasks[i].done.toggle()
+        PersonalTaskLibrary.shared.setDone(tasks[i].done, task: tasks[i], in: url)
         save()
     }
 
     private func remove(_ task: TaskItem) {
+        PersonalTaskLibrary.shared.dismiss(task: task, in: url, store: store)
         tasks.removeAll { $0.id == task.id }
         save()
     }
@@ -7121,6 +7143,7 @@ private struct NoteTasksPanel: View {
         guard !trimmed.isEmpty else { return }
         tasks.append(TaskItem(text: trimmed, done: false))
         newTask = ""
+        PersonalTaskLibrary.shared.noteAdded(trimmed, in: url, store: store)
         save()
     }
 
@@ -7243,6 +7266,7 @@ private struct SavedSessionView: View {
                                        onEnhanceBlock: engine.isAvailable ? enhanceBlock : nil,
                                        bottomInset: showsAsk && !practice ? NoteAskBar.clearance : 0,
                                        onEdit: { scheduleSave($0) })
+                        .id(url)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .padding(.leading, 4)
                 }
@@ -7273,8 +7297,10 @@ private struct SavedSessionView: View {
         .navigationTitle("")
         .detailPanelBackground(inset: insetPanel)
         .onAppear { load(url); reloadEventInfo(url) }
-        .onChange(of: url) { _, newURL in
-            flushSave()
+        .onChange(of: url) { oldURL, newURL in
+            // `url` is already the note just opened. Save the editor into the
+            // one being left, or the previous summary lands in the new file.
+            flushSave(to: oldURL)
             editingTitle = false
             peopleOpen = false
             load(newURL)
@@ -7872,10 +7898,12 @@ private struct SavedSessionView: View {
             // Stream the model output straight into the editor so the notes fill
             // in live. `scheduleSave` is suppressed while enhancing, so these
             // partial writes never touch disk.
+            let personal = UserDefaults.standard.bool(forKey: AppSettings.personalTasksEnabledKey)
             let enhanced = await engine.enhance(
                 notes: anchors,
                 transcript: transcript,
-                customInstructions: enhanceTemplateInstructions
+                customInstructions: enhanceTemplateInstructions,
+                extractTasks: !personal
             ) { partial in
                 guard target == url else { return }
                 notes = partial
@@ -7890,11 +7918,20 @@ private struct SavedSessionView: View {
             }
             enhanceError = nil
             let split = SessionStore.splitActionItems(from: enhanced.notesMarkdown)
-            let extracted = enhanced.actionItems ?? []
-            let merged = SessionStore.mergeTasks(
-                new: split.tasks + extracted,
-                existing: existing
-            )
+            let merged: [TaskItem]
+            if personal {
+                merged = await PersonalTaskLibrary.shared.checklist(
+                    existing: existing,
+                    transcript: transcript,
+                    noteURL: target,
+                    store: store
+                )
+            } else {
+                merged = SessionStore.mergeTasks(
+                    new: split.tasks + (enhanced.actionItems ?? []),
+                    existing: existing
+                )
+            }
             notes = split.notes
             tasks = merged
             store.saveNotesAndTasks(target, notes: split.notes, tasks: merged)
@@ -8138,11 +8175,11 @@ private struct SavedSessionView: View {
         }
     }
 
-    private func flushSave() {
+    private func flushSave(to target: URL? = nil) {
         saveTask?.cancel()
         saveTask = nil
         guard notes != loadedNotes else { return }
-        store.saveNotes(url, notes: notes)
+        store.saveNotes(target ?? url, notes: notes)
         loadedNotes = notes
     }
 }
