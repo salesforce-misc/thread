@@ -26,6 +26,55 @@ import Speech
 /// Dictation. Option-Space starts and stops it. The notch shows the transcript,
 /// then the cleaned line, and that line is pasted at the cursor.
 
+/// The last few finished dictation lines. Newest first. Empty stops are not kept.
+@MainActor
+final class DictationHistory: ObservableObject {
+    static let shared = DictationHistory()
+    static let steps = [0, 5, 10, 50]
+
+    struct Item: Identifiable, Codable, Equatable {
+        var id: UUID
+        var text: String
+        var createdAt: Date
+    }
+
+    @Published private(set) var items: [Item] = []
+    private let key = "dictation.recent"
+
+    static var limit: Int {
+        let raw = UserDefaults.standard.object(forKey: AppSettings.dictationKeepKey) as? Int ?? 5
+        return steps.contains(raw) ? raw : 5
+    }
+
+    private init() {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let saved = try? JSONDecoder().decode([Item].self, from: data) else { return }
+        items = Array(saved.prefix(Self.limit))
+    }
+
+    func add(_ text: String) {
+        guard Self.limit > 0 else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        items.insert(Item(id: UUID(), text: trimmed, createdAt: Date()), at: 0)
+        trim(to: Self.limit)
+    }
+
+    /// Drops the oldest lines when Settings lowers the count. A higher count only makes room.
+    func apply(limit: Int) {
+        let next = Self.steps.contains(limit) ? limit : 5
+        UserDefaults.standard.set(next, forKey: AppSettings.dictationKeepKey)
+        trim(to: next)
+    }
+
+    private func trim(to limit: Int) {
+        if items.count > limit { items = Array(items.prefix(limit)) }
+        if let data = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+}
+
 /// The key the user chose in Settings. One press starts, the next press stops.
 struct DictationShortcut: Equatable {
     var keyCode: UInt16
@@ -803,6 +852,7 @@ final class DictationNotchSession: ObservableObject {
             let final = self.withoutFillers(self.polished(rewritten, learn: false))
             model.dictationCleaning = false
             model.dictationLine = final
+            DictationHistory.shared.add(final)
             await self.deliver(final, element: element, app: app)
             self.finishing = false
             self.collapseNow()

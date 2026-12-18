@@ -18,21 +18,50 @@
 import SwiftUI
 import AppKit
 
+enum SettingsPane: Hashable {
+    case appearance, keys, context, tasks, integration
+}
+
+/// Which Settings tab is open. The Tasks and Dictations gears set this, then
+/// show the window, so the pane is already selected when it appears.
+@MainActor
+final class SettingsRoute: ObservableObject {
+    static let shared = SettingsRoute()
+    static let dictationAnchor = "settings.speechDictation"
+    @Published var pane: SettingsPane = .appearance
+    /// Set when the Dictations gear asks Context to show Speech Dictation.
+    @Published var focusDictation = false
+
+    func open(_ pane: SettingsPane, dictation: Bool = false) {
+        focusDictation = dictation
+        self.pane = pane
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+    }
+}
+
 /// The macOS Settings window (⌘,). The in-app Setup surface still has these
 /// controls, plus Glossary and Enhance Templates.
 struct ThreadSettings: View {
+    @ObservedObject private var route = SettingsRoute.shared
+
     var body: some View {
-        TabView {
+        TabView(selection: $route.pane) {
             AppearanceSettingsPane()
                 .tabItem { Label("Appearance", systemImage: "paintpalette") }
+                .tag(SettingsPane.appearance)
             KeysSettingsPane()
                 .tabItem { Label("Keys", systemImage: "key") }
+                .tag(SettingsPane.keys)
             ContextSettingsPane()
                 .tabItem { Label("Context", systemImage: "person.text.rectangle") }
+                .tag(SettingsPane.context)
             TasksSettingsPane()
                 .tabItem { Label("Tasks", systemImage: "checklist") }
+                .tag(SettingsPane.tasks)
             StorageSettingsPane()
                 .tabItem { Label("Integration", systemImage: "puzzlepiece.extension") }
+                .tag(SettingsPane.integration)
         }
         .frame(width: 560, height: 640)
     }
@@ -44,6 +73,7 @@ private struct AppearanceSettingsPane: View {
     @AppStorage(AppSettings.notificationStyleKey) private var notificationStyle = ""
     @AppStorage(AppSettings.transcriptFinalOnlyKey) private var finalLinesOnly = false
     @AppStorage(AppSettings.transcriptBreakLinesKey) private var breakOnPause = false
+    @AppStorage(AppSettings.transcriptFontSizeKey) private var transcriptSize = 13
 
     var body: some View {
         Form {
@@ -54,6 +84,18 @@ private struct AppearanceSettingsPane: View {
             }
             .pickerStyle(.segmented)
             Text("Follow your Mac's light or dark setting, or keep Thread on one of them.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Stepper(value: $transcriptSize, in: 13...22, step: 3) {
+                HStack {
+                    Text("Transcript size")
+                    Spacer()
+                    Text("\(transcriptSize)")
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+            Text("The live transcript bubbles use this size. Speaker names stay smaller.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             Section("Notification") {
@@ -315,11 +357,14 @@ private struct ContextSettingsPane: View {
     @AppStorage(AppSettings.glossaryEnabledKey) private var glossaryEnabled = true
     @AppStorage(AppSettings.meetingGlossaryEnabledKey) private var meetingGlossaryEnabled = true
     @AppStorage(AppSettings.dictationAutoFormatKey) private var autoFormat = true
+    @AppStorage(AppSettings.dictationKeepKey) private var dictationKeep = 5
     @AppStorage(AppSettings.speakerIdentificationKey)
     private var speakerRate = SpeakerIdentificationRate.standard
     @AppStorage(MeetingLanguageSetting.key) private var meetingLanguage = ""
+    @AppStorage(AppSettings.catinatKey) private var catinat = false
     @State private var meetingLanguages: [(id: String, label: String)] = []
     @State private var fillerDraft = ""
+    @ObservedObject private var route = SettingsRoute.shared
 
     private var terms: [GlossaryTerm] {
         glossary.terms.sorted {
@@ -332,6 +377,7 @@ private struct ContextSettingsPane: View {
     }
 
     var body: some View {
+        ScrollViewReader { proxy in
         Form {
             Section {
                 Picker("Default Language", selection: $meetingLanguage) {
@@ -341,6 +387,19 @@ private struct ContextSettingsPane: View {
                     }
                 }
                 Text("Beta. Meetings and dictation use this language. System follows your Mac. Glossary and filler words stay off when this is not English, and glossary stays off on a note with extra languages.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Toggle(isOn: $catinat) {
+                    HStack(spacing: 6) {
+                        Text("Catinat Multi-Language Processing")
+                        Text("Experimental")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .overlay(Capsule().stroke(Color.secondary.opacity(0.45)))
+                    }
+                }
+                Text("When a call uses more than one language, Thread keeps one recognizer’s sentence and drops the other. It does not mix the two.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } header: {
@@ -371,6 +430,30 @@ private struct ContextSettingsPane: View {
             }
             Section("Speech Dictation") {
                 ShortcutSetting()
+                    .id(SettingsRoute.dictationAnchor)
+                Stepper(value: Binding(
+                    get: {
+                        DictationHistory.steps.firstIndex(of: dictationKeep)
+                            ?? DictationHistory.steps.firstIndex(of: 5)
+                            ?? 1
+                    },
+                    set: { index in
+                        let next = DictationHistory.steps[min(max(index, 0), DictationHistory.steps.count - 1)]
+                        dictationKeep = next
+                        DictationHistory.shared.apply(limit: next)
+                    }
+                ), in: 0...DictationHistory.steps.count - 1) {
+                    HStack {
+                        Text("Lines to keep")
+                        Spacer()
+                        Text("\(DictationHistory.steps.contains(dictationKeep) ? dictationKeep : 5)")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+                Text("The Dictations page keeps this many finished lines. The oldest one drops off. Zero keeps nothing and hides Dictations.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                 Toggle("Auto-formatting", isOn: $autoFormat)
                 Text("The final line can be sentences, a bullet list, a numbered list, or a mix, in the order you said them.")
                     .font(.callout)
@@ -485,6 +568,18 @@ private struct ContextSettingsPane: View {
         }
         .onChange(of: speakerRate) { _, _ in
             SpeakerVisionMonitor.shared.applyRate()
+        }
+        .onChange(of: route.focusDictation) { _, _ in scrollDictation(proxy) }
+        .onChange(of: route.pane) { _, _ in scrollDictation(proxy) }
+        .onAppear { scrollDictation(proxy) }
+        }
+    }
+
+    private func scrollDictation(_ proxy: ScrollViewProxy) {
+        guard route.focusDictation, route.pane == .context else { return }
+        DispatchQueue.main.async {
+            proxy.scrollTo(SettingsRoute.dictationAnchor, anchor: .top)
+            route.focusDictation = false
         }
     }
 

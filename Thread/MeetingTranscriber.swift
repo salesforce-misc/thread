@@ -972,6 +972,37 @@ final class MeetingTranscriber: LiveTranscriber {
         onWinner?(winner.text, false, winner.label, winner.start, winner.end)
     }
 
+    /// Experimental. One sentence from the recognizer that matches it. The other is dropped.
+    private var catinat: Bool {
+        UserDefaults.standard.bool(forKey: AppSettings.catinatKey)
+    }
+
+    /// Saves each spoken sentence from the recognizer whose language it matches.
+    /// Overlapping text from the other recognizer is not written.
+    private func commitCatinat(_ group: [Utterance]) {
+        let sentences = group
+            .flatMap { Self.sentenceUtterances($0) }
+            .sorted { $0.start < $1.start }
+        var kept: [Utterance] = []
+        for sentence in sentences {
+            if kept.contains(where: { Self.overlaps($0, sentence) }) { continue }
+            let cluster = sentences.filter { Self.overlaps($0, sentence) }
+            guard let winner = Self.leading(cluster) else { continue }
+            kept.append(winner)
+            onStatus?("catinat \(winner.label) \"\(Self.clip(winner.text))\"")
+            commit(Pick(
+                label: winner.label,
+                text: winner.text,
+                start: winner.start,
+                end: winner.end,
+                coveredEnd: winner.end,
+                spokenStart: winner.start,
+                confidence: Self.languageScore(text: winner.text, languageID: winner.languageID).confidence,
+                opponents: []
+            ))
+        }
+    }
+
     /// Joins the base-language pieces. A foreign line replaces them only when that whole line
     /// is its language. A phrase inside a mixed line is kept. Two recorders must agree only
     /// when the extra words are still the base language.
@@ -984,6 +1015,10 @@ final class MeetingTranscriber: LiveTranscriber {
             }
             let names = group.map { "\($0.label) \"\(Self.clip($0.text))\"" }.joined(separator: ", ")
             onStatus?("drop \(names)")
+            return
+        }
+        if catinat {
+            commitCatinat(group)
             return
         }
         let choice = Self.choice(group, baseID: primaryLanguageID)
@@ -1012,6 +1047,11 @@ final class MeetingTranscriber: LiveTranscriber {
                 if lhs.element.isPrimary != rhs.element.isPrimary { return lhs.element.isPrimary }
                 return lhs.offset < rhs.offset
             }.map(\.element)
+            if catinat {
+                reservations.remove(at: index)
+                commitCatinat(ordered)
+                continue
+            }
             let choice = Self.choice(ordered, baseID: primaryLanguageID)
             if choice.hold && !finalizing && !phraseSettled(reservations[index]) {
                 index += 1

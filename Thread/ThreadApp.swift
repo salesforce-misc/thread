@@ -19,6 +19,15 @@ import SwiftUI
 import Sparkle
 
 @main
+enum ThreadMain {
+    static func main() {
+        if CommandLine.arguments.contains(BrowserScriptHost.launchArgument) {
+            BrowserScriptHost.serve()
+        }
+        ThreadApp.main()
+    }
+}
+
 struct ThreadApp: App {
     // Owns the Sparkle updater for the app's lifetime and starts it on launch.
     #if DEBUG

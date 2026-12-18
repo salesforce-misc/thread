@@ -162,7 +162,7 @@ struct ContentView: View {
         // Tapping New opens the expanded blank compose view, not the compact rail.
         if composingNew { return false }
         switch selectionKind {
-        case .home, .tasks, .templates, .session: return false
+        case .home, .tasks, .dictation, .templates, .session: return false
         case .live: return capture.entries.isEmpty
         }
     }
@@ -223,10 +223,28 @@ struct ContentView: View {
         Binding(
             get: { columnVisibility },
             set: { newValue in
+                let window = NSApp.keyWindow ?? NSApp.mainWindow
+                let held = window?.frame
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
                     columnVisibility = newValue
+                }
+                // The split view adds the sidebar's width to the window. Put the
+                // frame back so the note gives up the space instead.
+                guard !isCompact, let held, let window else { return }
+                func restore() {
+                    guard window.frame.width > held.width + 1 else { return }
+                    if window.minSize.width > held.width {
+                        window.minSize = NSSize(
+                            width: min(held.width, WindowSizer.minimumWidth),
+                            height: window.minSize.height)
+                    }
+                    window.setFrame(held, display: true, animate: false)
+                }
+                DispatchQueue.main.async {
+                    restore()
+                    DispatchQueue.main.async { restore() }
                 }
             }
         )
@@ -287,6 +305,9 @@ struct ContentView: View {
             .background {
                 NoteSelectionRelay(nav: nav, onChange: applySelectionChange)
             }
+            .navigationSplitViewColumnWidth(
+                min: WindowSizer.minimumWidth - SidebarColumnWidth.expandedWidth,
+                ideal: WindowSizer.pageWidth - SidebarColumnWidth.expandedWidth)
         }
         .animation(nil, value: columnVisibility)
     }
@@ -453,9 +474,10 @@ struct ContentView: View {
                                     pageHeight: isCompact ? nil : WindowSizer.pageHeight))
             .background(SidebarToggleBezel(hidden: liquidGlass,
                                            visibility: columnVisibility))
-            // Enforce a readable width floor (compact rail may stay narrow). This
-            // drives the window minimum via `.windowResizability(.contentMinSize)`.
-            .frame(minWidth: isCompact ? WindowSizer.compactWidth : WindowSizer.pageWidth,
+            // One width floor for the expanded window, sidebar open or closed.
+            // pageWidth is only the size a note opens at. This drives the window
+            // minimum via `.windowResizability(.contentMinSize)`.
+            .frame(minWidth: isCompact ? WindowSizer.compactWidth : WindowSizer.minimumWidth,
                    maxWidth: .infinity, maxHeight: .infinity)
             // Hidden ⌘F trigger.
             .background(
@@ -594,6 +616,14 @@ struct ContentView: View {
         }
         if newValue == .liveCurrent, capture.isActive {
             pane = .transcript
+        }
+        if newValue == .dictation {
+            composingNew = false
+            showSetup = false
+            setupReturnSelection = nil
+            showTasks = false
+            tasksReturnSelection = nil
+            showAI = false
         }
         if newValue == .home || newValue == .templates {
             composingNew = false
@@ -817,6 +847,8 @@ struct ContentView: View {
         Group {
             if nav.item == .tasks || showTasks {
                 tasksDetail
+            } else if nav.item == .dictation {
+                dictationDetail
             } else if showSetup {
                 setupDetail
             } else if nav.item == .home {
@@ -1217,6 +1249,15 @@ struct ContentView: View {
             .onExitCommand(perform: closeTasks)
     }
 
+    /// The last five dictation lines. Same page shape as Tasks, with Copy on each row.
+    private var dictationDetail: some View {
+        DictationList()
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .clippedToDetailPanel()
+            .detailPanelBackground()
+            .navigationTitle("")
+    }
+
     /// The Setup surface — a liquid-glass panel styled like the Glossary panel:
     /// a `.glassEffect(.regular)` card at corner radius 20 with a 12px margin.
     /// The backdrop keeps the surrounding margin from showing through. Empty
@@ -1448,7 +1489,7 @@ struct ContentView: View {
 
     @ViewBuilder private var sessionDetail: some View {
         switch selection ?? .home {
-        case .home, .tasks, .templates:
+        case .home, .tasks, .templates, .dictation:
             EmptyView()
         case .liveCurrent:
             SessionDetailView(capture: capture,
@@ -1540,6 +1581,7 @@ struct ContentView: View {
         // switcher, and the enhance + chat buttons — the panel owns the surface.
         if !showSetup
             && !showTasks
+            && nav.item != .dictation
             && !isCompact {
             // Centered Transcript / Notes switcher. Half the column, since centring
             // is relative to the whole window: half of what the column takes puts it
@@ -2179,10 +2221,20 @@ private struct HomeIntroPage: View {
 
     private var rows: [Row] {
         [
+                Row(symbol: "character.bubble",
+                    title: "More than one language",
+                    detail: "Settings → Context → Language. Catinat Multi-Language Processing is off, and marked Experimental. When it is on, a call that uses more than one language keeps one recognizer’s sentence and drops the other. It does not mix the two. Thanks to Alexandre Catinat.",
+                    heading: "1.0.27"),
+                Row(symbol: "textformat.size",
+                    title: "Transcript size",
+                    detail: "Settings → Appearance, under Theme. The live transcript can be 13, 16, 19, or 22. Speaker names stay smaller. Thanks to Maurizio Bella."),
+                Row(symbol: "mic",
+                    title: "Dictations",
+                    detail: "Finished shortcut lines are kept in the sidebar, newest first, with Copy on each one. Settings → Context → Speech Dictation → Lines to keep starts at 5, and can be 10 or 50. Zero keeps nothing and hides Dictations. The shortcut still pastes. Thanks to Maurizio Bella."),
                 Row(symbol: "keyboard",
                     title: "Notes",
                     detail: "Typing in a note stays responsive. The note is saved after a pause, or when you leave it.",
-                    heading: "1.0.25"),
+                    heading: "Previous · 1.0.25"),
                 Row(symbol: "textformat",
                     title: "Format",
                     detail: "Select text and a bar appears for Text, headings, bold, italic, strikethrough, link, and lists. It closes when you click away."),
@@ -2922,6 +2974,7 @@ private struct TemplatesLibrary: View {
 enum SidebarItem: Hashable {
     case home
     case tasks
+    case dictation
     case templates
     case liveCurrent
     case session(URL)
@@ -2934,13 +2987,14 @@ final class NoteNavigation: ObservableObject {
     @Published var item: SidebarItem? = .home
 
     enum Kind: Equatable {
-        case home, tasks, templates, live, session
+        case home, tasks, dictation, templates, live, session
     }
 
     static func kind(of item: SidebarItem?) -> Kind {
         switch item ?? .home {
         case .home: return .home
         case .tasks: return .tasks
+        case .dictation: return .dictation
         case .templates: return .templates
         case .liveCurrent: return .live
         case .session: return .session
@@ -3031,6 +3085,7 @@ private struct Sidebar: View {
     /// Sub-folders start closed. A path here is one the user opened.
     @AppStorage("thread.expandedSubfolders") private var expandedStore = ""
     @AppStorage("thread.collapsedSeries") private var collapsedSeriesStore = ""
+    @AppStorage(AppSettings.dictationKeepKey) private var dictationKeep = 5
     @State private var editingFolderURL: URL?
     @State private var folderEditText = ""
     @State private var dropTarget: URL?
@@ -3132,11 +3187,26 @@ private struct Sidebar: View {
         List(selection: $nav.item) {
             sidebarLink("Home", systemImage: "house", item: .home)
             sidebarLink("Tasks", systemImage: "checklist", item: .tasks)
+            if showsDictations {
+                sidebarLink("Dictations", systemImage: "mic", item: .dictation)
+            }
             sidebarLink("Templates", systemImage: "list.bullet.rectangle", item: .templates)
             notesRows
         }
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
+        .onChange(of: dictationKeep) { _, value in
+            let count = DictationHistory.steps.contains(value) ? value : 5
+            if count == 0, nav.item == .dictation {
+                nav.item = .home
+            }
+        }
+    }
+
+    /// Zero lines means dictation is not kept, so the row stays out of the list.
+    private var showsDictations: Bool {
+        let count = DictationHistory.steps.contains(dictationKeep) ? dictationKeep : 5
+        return count > 0
     }
 
     /// Plain image plus title. `Label` draws its symbol in the sidebar icon
@@ -5682,6 +5752,90 @@ private struct AllTasksView: View {
     }
 }
 
+/// Recent dictation lines. Rows match the Tasks page, with Copy on each one.
+private struct DictationList: View {
+    @ObservedObject private var history = DictationHistory.shared
+    @AppStorage(AppSettings.dictationKeepKey) private var keep = 5
+    @State private var copiedID: UUID?
+
+    private var keepCount: Int { DictationHistory.steps.contains(keep) ? keep : 5 }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Dictations")
+                        .font(.system(size: 22, weight: .bold))
+                    Text(history.items.isEmpty
+                         ? "Lines from the shortcut show up here"
+                         : "The last \(history.items.count) from the shortcut")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if history.items.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "mic")
+                            .font(.system(size: 28, weight: .regular))
+                            .foregroundStyle(.tertiary)
+                        Text("No dictations yet")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Text("A finished shortcut line is kept here. The oldest drops off after \(keepCount).")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 48)
+                } else {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(history.items) { item in
+                            HStack(alignment: .firstTextBaseline, spacing: 9) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.text)
+                                        .font(.body)
+                                        .foregroundStyle(.primary)
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    Text(item.createdAt.formatted(date: .abbreviated, time: .shortened))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                Button { copy(item) } label: {
+                                    Image(systemName: copiedID == item.id ? "checkmark" : "doc.on.doc")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 16, height: 16)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Copy")
+                                .accessibilityLabel("Copy dictation")
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 16)
+            .padding(.bottom, 24)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private func copy(_ item: DictationHistory.Item) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(item.text, forType: .string)
+        copiedID = item.id
+        Task {
+            try? await Task.sleep(for: .seconds(1.2))
+            if copiedID == item.id { copiedID = nil }
+        }
+    }
+}
+
 /// Renders an AI answer's lightweight Markdown — paragraphs, bullet and
 /// numbered lists, inline bold/italic — in blue, with `[n]` citation markers
 /// shown as small raised superscripts.
@@ -7058,7 +7212,7 @@ private struct NoteTasksPanel: View {
             VStack(spacing: 8) {
                 ForEach(tasks) { row($0) }
             }
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 16)
             .padding(.vertical, 4)
         }
     }
@@ -7121,7 +7275,7 @@ private struct NoteTasksPanel: View {
                 .font(.system(size: 12))
                 .onSubmit(add)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
         .padding(.vertical, 10)
     }
 
@@ -8303,11 +8457,13 @@ private struct AppendingLiveTranscript: View {
 /// under a single speaker label.
 private struct GroupedTranscript: View, Equatable {
     let items: [TranscriptItem]
+    @AppStorage(AppSettings.transcriptFontSizeKey) private var transcriptSize = 13
 
     // Equal when the same lines with the same text are present, so SwiftUI can
     // skip rebuilding the committed transcript on unrelated (draft) updates.
     static func == (lhs: GroupedTranscript, rhs: GroupedTranscript) -> Bool {
         guard lhs.items.count == rhs.items.count else { return false }
+        guard lhs.transcriptSize == rhs.transcriptSize else { return false }
         for (a, b) in zip(lhs.items, rhs.items)
         where a.id != b.id || a.text != b.text || a.isLive != b.isLive || a.speakerName != b.speakerName {
             return false
@@ -8355,13 +8511,14 @@ private struct GroupedTranscript: View, Equatable {
                 // meeting participants on the left).
                 if let name = group.speakerName, !name.isEmpty {
                     Text(name)
-                        .font(.caption).fontWeight(.semibold)
+                        .font(.system(size: max(10, CGFloat(transcriptSize) - 3), weight: .semibold))
                         .foregroundStyle(.secondary)
                         .padding(isYou ? .trailing : .leading, 14)
                         .padding(.bottom, 1)
                 }
                 ForEach(group.lines) { line in
-                    BubbleLine(text: line.text, isYou: isYou, isLive: line.isLive)
+                    BubbleLine(text: line.text, isYou: isYou, isLive: line.isLive,
+                               size: CGFloat(transcriptSize))
                         .id(line.id)
                 }
             }
@@ -8374,10 +8531,11 @@ private struct BubbleLine: View {
     let text: String
     let isYou: Bool
     let isLive: Bool
+    var size: CGFloat = 13
 
     var body: some View {
         let line = Text(text)
-            .font(.body)
+            .font(.system(size: size))
             .foregroundStyle(isLive ? .secondary : .primary)
             .multilineTextAlignment(isYou ? .trailing : .leading)
             .textSelection(.enabled)

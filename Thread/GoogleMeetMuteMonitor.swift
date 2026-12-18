@@ -1524,40 +1524,40 @@ private final class ChromeMeetMuteScript: @unchecked Sendable {
         "return b.getAttribute('data-is-muted')==='true'?'muted':'open';}}" +
         "return 'missing';})()"
 
-    private var script: NSAppleScript?
+    private let queue = DispatchQueue(label: "com.thread.meet-mute-script")
 
     static func read(completion: @escaping @Sendable (Answer) -> Void) {
-        shared.readOnMain(completion: completion)
+        shared.readOnQueue(completion: completion)
     }
 
-    private func readOnMain(completion: @escaping @Sendable (Answer) -> Void) {
-        let run = { [self] in
-            if script == nil {
-                script = NSAppleScript(source: """
-                tell application "Google Chrome"
-                    if (count of windows) is 0 then return "missing"
-                    set t to active tab of front window
-                    try
-                        set u to URL of t
-                    on error
-                        return "missing"
-                    end try
-                    if u does not contain "meet.google.com/" then return "missing"
-                    try
-                        return execute t javascript "\(Self.javaScript)"
-                    on error
-                        return "failed"
-                    end try
-                end tell
-                """)
-            }
-            var errorInfo: NSDictionary?
-            let result = script?.executeAndReturnError(&errorInfo)
-            if errorInfo != nil {
+    private func readOnQueue(completion: @escaping @Sendable (Answer) -> Void) {
+        queue.async {
+            let source = """
+            tell application "Google Chrome"
+                if (count of windows) is 0 then return "missing"
+                set t to active tab of front window
+                try
+                    set u to URL of t
+                on error
+                    return "missing"
+                end try
+                if u does not contain "meet.google.com/" then return "missing"
+                try
+                    return execute t javascript "\(Self.javaScript)"
+                on error
+                    return "failed"
+                end try
+            end tell
+            """
+            let text: String
+            switch BrowserScriptHost.shared.run(source) {
+            case .failure:
                 completion(.failed)
                 return
+            case .success(let value):
+                text = value
             }
-            let tokens = (result?.stringValue ?? "")
+            let tokens = text
                 .split(separator: "\n")
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { $0 == "muted" || $0 == "open" }
@@ -1570,11 +1570,6 @@ private final class ChromeMeetMuteScript: @unchecked Sendable {
                 return
             }
             completion(tokens[0] == "muted" ? .muted : .open)
-        }
-        if Thread.isMainThread {
-            run()
-        } else {
-            DispatchQueue.main.async(execute: run)
         }
     }
 }

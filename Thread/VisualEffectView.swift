@@ -52,6 +52,8 @@ enum AppSettings {
     static let transcriptFinalOnlyKey = "transcript.finalOnly"
     /// Each finished stretch is its own bubble, even when the same person continues.
     static let transcriptBreakLinesKey = "transcript.breakLines"
+    /// Point size of the live transcript bubbles. Missing means body size, 13.
+    static let transcriptFontSizeKey = "transcript.fontSize"
     // Experimental: label transcript turns with on-screen speaker names read from
     // the meeting window. Off by default; needs Accessibility permission.
     static let speakerNamesKey = "speakerNames.enabled"
@@ -83,12 +85,16 @@ enum AppSettings {
     /// Extra spoken languages last chosen in the globe. A new note starts here.
     /// The note file itself keeps the set for that note.
     static let noteExtraLanguagesKey = "note.extraLanguages"
+    /// Experimental. One recognizer's sentence is kept. The other is dropped.
+    static let catinatKey = "language.catinat"
     /// How often a recording reads the meeting window for who is speaking.
     /// Missing means Standard, the rate Thread already used.
     static let speakerIdentificationKey = "speakerIdentification.rate"
     /// The final dictation line may become sentences, bullets, or a mix.
     /// Missing means on.
     static let dictationAutoFormatKey = "dictation.autoFormat"
+    /// How many finished dictation lines the Dictations page keeps. 5, 10, or 50.
+    static let dictationKeepKey = "dictation.keep"
 }
 
 /// How often speaker identification looks at the meeting window.
@@ -608,6 +614,9 @@ struct WindowSizer: NSViewRepresentable {
     /// dragged to on the 14-inch MacBook: a near-square page, not the old rail.
     static let pageWidth: CGFloat = 800
     static let pageHeight: CGFloat = 800
+    /// Smallest expanded window. The sidebar is part of this, not added on top,
+    /// so opening the list does not push a window the user already narrowed.
+    static let minimumWidth: CGFloat = 480
 
     var targetWidth: CGFloat
     /// `nil` leaves the height as the user left it.
@@ -656,17 +665,20 @@ struct WindowSizer: NSViewRepresentable {
                 frame.size.height = nextHeight
             }
             frame = WindowSizer.fitted(frame, on: window.screen ?? NSScreen.main)
+            let minWidth = targetWidth <= WindowSizer.compactWidth
+                ? WindowSizer.compactWidth
+                : WindowSizer.minimumWidth
             // Lower the minimum before shrinking, or the compact rail can't be reached.
-            if frame.width < window.minSize.width {
-                window.minSize = NSSize(width: frame.width, height: 420)
+            if frame.width < window.minSize.width || window.minSize.width > minWidth {
+                window.minSize = NSSize(width: min(frame.width, minWidth), height: 420)
             }
             guard abs(frame.width - window.frame.width) > 1
                     || abs(frame.height - window.frame.height) > 1 else {
-                window.minSize = NSSize(width: frame.width, height: 420)
+                window.minSize = NSSize(width: minWidth, height: 420)
                 return
             }
             window.setFrame(frame, display: true)
-            window.minSize = NSSize(width: frame.width, height: 420)
+            window.minSize = NSSize(width: minWidth, height: 420)
         }
 
         /// The short rail is 560pt. Growing that into the page is the default;

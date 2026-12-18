@@ -167,10 +167,9 @@ enum FirefoxTabs {
     }
 }
 
-/// Reads one browser's open tabs via AppleScript. The script runs off the click
-/// thread. A failed read is an error, not an empty tab list.
+/// Reads one browser's open tabs via AppleScript. The script runs in a helper
+/// process. A failed read is an error, not an empty tab list.
 final class BrowserTabsReader: @unchecked Sendable {
-    private var script: NSAppleScript?
     private let source: String
     private let queue = DispatchQueue(label: "com.thread.browser-tabs")
     private let lock = NSLock()
@@ -212,20 +211,14 @@ final class BrowserTabsReader: @unchecked Sendable {
                 busy = false
                 lock.unlock()
             }
-            if script == nil { script = NSAppleScript(source: source) }
-            guard let script else {
-                completion(nil, 1, "Could not compile the browser script")
+            let joined: String
+            switch BrowserScriptHost.shared.run(source) {
+            case .failure(let failure):
+                completion(nil, failure.code, failure.message)
                 return
+            case .success(let text):
+                joined = text
             }
-            var errorInfo: NSDictionary?
-            let result = script.executeAndReturnError(&errorInfo)
-            if let errorInfo {
-                let code = errorInfo["NSAppleScriptErrorNumber"] as? Int ?? 0
-                let message = errorInfo["NSAppleScriptErrorMessage"] as? String
-                completion(nil, code, message)
-                return
-            }
-            let joined = result.stringValue ?? ""
             let tabs = joined
                 .split(separator: "\n", omittingEmptySubsequences: true)
                 .map { line -> TabInfo in
@@ -1455,42 +1448,39 @@ private final class ChromeMeetLeftScript: @unchecked Sendable {
         "if(t.indexOf('you left the meeting')!==-1||t.indexOf('return to home screen')!==-1)return 'left';" +
         "return 'in';})()"
 
-    private var script: NSAppleScript?
-    private var compiledFor: String?
     private let queue = DispatchQueue(label: "com.thread.meet-left")
 
     func read(code: String?, completion: @escaping @Sendable (Answer) -> Void) {
-        queue.async { [self] in
+        queue.async {
             let key = code ?? ""
-            if script == nil || compiledFor != key {
-                let roomCheck = key.isEmpty ? "" : "if u does not contain \"\(key)\" then return \"missing\""
-                script = NSAppleScript(source: """
-                tell application "Google Chrome"
-                    if (count of windows) is 0 then return "missing"
-                    set t to active tab of front window
-                    try
-                        set u to URL of t
-                    on error
-                        return "missing"
-                    end try
-                    if u does not contain "meet.google.com/" then return "missing"
-                    \(roomCheck)
-                    try
-                        return execute t javascript "\(Self.javaScript)"
-                    on error
-                        return "missing"
-                    end try
-                end tell
-                """)
-                compiledFor = key
-            }
-            var errorInfo: NSDictionary?
-            let result = script?.executeAndReturnError(&errorInfo)
-            if errorInfo != nil {
+            let roomCheck = key.isEmpty ? "" : "if u does not contain \"\(key)\" then return \"missing\""
+            let source = """
+            tell application "Google Chrome"
+                if (count of windows) is 0 then return "missing"
+                set t to active tab of front window
+                try
+                    set u to URL of t
+                on error
+                    return "missing"
+                end try
+                if u does not contain "meet.google.com/" then return "missing"
+                \(roomCheck)
+                try
+                    return execute t javascript "\(Self.javaScript)"
+                on error
+                    return "missing"
+                end try
+            end tell
+            """
+            let text: String
+            switch BrowserScriptHost.shared.run(source) {
+            case .failure:
                 completion(.missing)
                 return
+            case .success(let value):
+                text = value
             }
-            switch result?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            switch text.trimmingCharacters(in: .whitespacesAndNewlines) {
             case "left": completion(.left)
             case "in": completion(.inCall)
             default: completion(.missing)
