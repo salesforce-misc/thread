@@ -452,8 +452,11 @@ final class DictationNotchSession: ObservableObject {
     var stripFillers: (@MainActor (String) -> String)?
     /// Saves a name the speaker spelled, so the next hearing uses that spelling.
     var learnSpelling: (@MainActor (String, String) -> Void)?
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
     private let box = TranscriberBox()
+    /// The input device went away. The engine is already stopped; do not remove its tap.
+    private var inputRetired = false
+    private var inputObserver: NSObjectProtocol?
     private var transcriber: MeetingTranscriber?
     private var hotKey: EventHotKeyRef?
     private var hotKeyHandler: EventHandlerRef?
@@ -478,7 +481,9 @@ final class DictationNotchSession: ObservableObject {
     /// The app in front when dictation started. The paste goes back there.
     private var targetApp: NSRunningApplication?
 
-    private init() {}
+    private init() {
+        watchInputChanges()
+    }
 
     /// Registers the shortcut from Settings with the system, so it fires even
     /// when another app is in front. Call again after the user picks a new one.
@@ -682,6 +687,7 @@ final class DictationNotchSession: ObservableObject {
                 await teardown()
                 return
             }
+            renewEngine()
             try installTap(feeding: transcriber)
         } catch {
             guard generation == token else { return }
@@ -699,12 +705,19 @@ final class DictationNotchSession: ObservableObject {
         DictationChime.start()
     }
 
+    /// A headset often reports no output rate until its link is up. The hardware
+    /// format is the rate the mic actually has.
+    private func tapFormat(_ input: AVAudioInputNode) -> AVAudioFormat? {
+        let output = input.outputFormat(forBus: 0)
+        if output.sampleRate > 0, output.channelCount > 0 { return output }
+        let hardware = input.inputFormat(forBus: 0)
+        if hardware.sampleRate > 0, hardware.channelCount > 0 { return hardware }
+        return nil
+    }
+
     private func installTap(feeding transcriber: MeetingTranscriber) throws {
         let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
-            throw DictationNotchError.noInput
-        }
+        guard let format = tapFormat(input) else { throw DictationNotchError.noInput }
         input.installTap(onBus: 0, bufferSize: 2048, format: format) { [box] buffer, _ in
             box.feed(buffer)
             let level = Self.microphoneLevel(buffer)
@@ -903,15 +916,53 @@ final class DictationNotchSession: ObservableObject {
     }
 
     private func teardown() async {
-        box.set(nil)
-        if tapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
-        }
-        if engine.isRunning { engine.stop() }
+        renewEngine()
         let current = transcriber
         transcriber = nil
         await current?.stop()
+    }
+
+    /// Drops the engine that was bound to the previous input. A new one opens
+    /// whatever macOS has selected the next time dictation starts.
+    private func renewEngine() {
+        box.set(nil)
+        if tapInstalled, !inputRetired, engine.isRunning {
+            engine.inputNode.removeTap(onBus: 0)
+        }
+        tapInstalled = false
+        if engine.isRunning { engine.stop() }
+        engine = AVAudioEngine()
+        inputRetired = false
+    }
+
+    private func watchInputChanges() {
+        guard inputObserver == nil else { return }
+        inputObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: nil,
+            queue: nil
+        ) { [weak self] note in
+            Task { @MainActor in
+                self?.inputChanged(note)
+            }
+        }
+    }
+
+    /// Posted after the engine has already stopped. Touching it here crashes,
+    /// so the tap is left in place and the engine is replaced on the next turn.
+    private func inputChanged(_ note: Notification) {
+        guard let changed = note.object as? AVAudioEngine, changed === engine else { return }
+        // Starting the engine can post this while the mic is still there.
+        guard !engine.isRunning else { return }
+        inputRetired = true
+        guard listening else { return }
+        generation &+= 1
+        listening = false
+        starting = false
+        finishing = false
+        DictationChime.stop()
+        collapseNow()
+        Task { await self.teardown() }
     }
 
     private func unwrap(_ text: String) -> String {

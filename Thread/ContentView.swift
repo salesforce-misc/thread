@@ -2221,10 +2221,14 @@ private struct HomeIntroPage: View {
 
     private var rows: [Row] {
         [
+                Row(symbol: "airpods.gen3",
+                    title: "Headset",
+                    detail: "Dictation uses the microphone macOS has selected, including a Bluetooth headset. Turning that headset off or on closes the shelf and leaves Thread running. The next press uses the mic that is connected. Thanks to Maurizio Bella.",
+                    heading: "1.0.28"),
                 Row(symbol: "character.bubble",
                     title: "More than one language",
                     detail: "Settings → Context → Language. Catinat Multi-Language Processing is off, and marked Experimental. When it is on, a call that uses more than one language keeps one recognizer’s sentence and drops the other. It does not mix the two. Thanks to Alexandre Catinat.",
-                    heading: "1.0.27"),
+                    heading: "Previous · 1.0.27"),
                 Row(symbol: "textformat.size",
                     title: "Transcript size",
                     detail: "Settings → Appearance, under Theme. The live transcript can be 13, 16, 19, or 22. Speaker names stay smaller. Thanks to Maurizio Bella."),
