@@ -712,8 +712,8 @@ struct ContentView: View {
                                     end: Date())
                 store.applyTextTransform({ glossary.correctMeeting($0, extraLanguageIDs: capture.peerLocaleIDs) }, to: target)
                 NotificationCenter.default.post(name: .threadSessionDidPersist, object: target)
-                // Another recording on a note that already exists. Summarize it.
-                // Do not create a canvas. That is only for a new note.
+                // Another recording on a note that already exists. Summarize it
+                // and create or update that note's canvas.
                 guard !entries.isEmpty else { return }
                 let templateInstructions = selectedEnhanceTemplate?.instructions
                 let spoken = glossary.correctMeeting(Self.spokenTranscript(entries), extraLanguageIDs: capture.peerLocaleIDs)
@@ -723,7 +723,7 @@ struct ContentView: View {
                                                     transcript: spoken,
                                                     existingTasks: store.loadTasks(target),
                                                     template: templateInstructions,
-                                                    allowCanvas: false)
+                                                    allowCanvas: true)
                 }
                 return
             }
@@ -780,11 +780,12 @@ struct ContentView: View {
         }.joined(separator: "\n")
     }
 
-    /// Writes the summary, then optionally creates a canvas or sends a Slack DM.
-    /// Canvas creation is only offered for a new note.
+    /// Writes the summary, then creates or updates the Slack canvas.
     private func summarizeStoppedNote(url: URL, notes: String, transcript: String,
                                       existingTasks: [TaskItem], template: String?,
                                       allowCanvas: Bool) async {
+        SlackNoteActivity.beginSummary(url)
+        defer { SlackNoteActivity.endSummary(url) }
         isEnhancing = true
         let personal = UserDefaults.standard.bool(forKey: AppSettings.personalTasksEnabledKey)
         let enhanced = await engine.enhance(
@@ -1987,7 +1988,8 @@ struct ContentView: View {
         guard let url = store.createEventNote(
             title: event.title,
             start: event.start,
-            people: event.participants
+            people: event.participants,
+            emails: event.participantEmails
         ) else { return }
         showTasks = false
         tasksReturnSelection = nil
@@ -2221,10 +2223,20 @@ private struct HomeIntroPage: View {
 
     private var rows: [Row] {
         [
+                Row(symbol: "arrow.triangle.2.circlepath",
+                    title: "Slack full backup",
+                    detail: "Settings → Integration → Slack full backup. It starts off, so recording, summaries, and the notes on this Mac stay as they are. The circle beside New Note shows up only after that switch is on, and only while Slack is connected. Daily and weekly run at 10:00am, or the next time Thread opens. A note that already matches its canvas is left alone. Edits you make in Slack stay in Slack.",
+                    heading: "1.0.29"),
+                Row(symbol: "doc.on.doc",
+                    title: "Slackbot skill",
+                    detail: "On that same page, under Slack full backup. Copy gives you a skill for a Slackbot that searches canvases whose titles start with Thread:. Thread does not run that search, and nothing is sent until Enable Integration is on."),
+                Row(symbol: "calendar",
+                    title: "Canvas",
+                    detail: "If Auto-create canvas is already on, the next time a recording stops, that note’s canvas uses the current shape. The title is Thread, the series name, and the day. The body has the day, the attendees, and the series link. The note in Thread keeps its own name."),
                 Row(symbol: "airpods.gen3",
                     title: "Headset",
                     detail: "Dictation uses the microphone macOS has selected, including a Bluetooth headset. Turning that headset off or on closes the shelf and leaves Thread running. The next press uses the mic that is connected. Thanks to Maurizio Bella.",
-                    heading: "1.0.28"),
+                    heading: "Previous · 1.0.28"),
                 Row(symbol: "character.bubble",
                     title: "More than one language",
                     detail: "Settings → Context → Language. Catinat Multi-Language Processing is off, and marked Experimental. When it is on, a call that uses more than one language keeps one recognizer’s sentence and drops the other. It does not mix the two. Thanks to Alexandre Catinat.",
@@ -3060,6 +3072,113 @@ private func folderChoices(in store: SessionStore, skipping parent: URL?) -> [(u
     return result
 }
 
+/// The same system popover as the language picker. It does not take the click on the circle.
+private struct HoverSystemPopover<Content: View>: NSViewRepresentable {
+    var shown: Bool
+    var content: Content
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        NSView(frame: CGRect(x: 0, y: 0, width: 28, height: 28))
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.sync(shown: shown, anchor: nsView, content: content)
+    }
+
+    final class Coordinator {
+        private let popover = NSPopover()
+        private let host = NSHostingController(rootView: AnyView(EmptyView()))
+
+        init() {
+            popover.behavior = .applicationDefined
+            popover.animates = true
+            popover.contentViewController = host
+        }
+
+        func sync<V: View>(shown: Bool, anchor: NSView, content: V) {
+            host.rootView = AnyView(content)
+            let fitted = host.sizeThatFits(in: CGSize(width: 260, height: 800))
+            let size = CGSize(width: min(max(fitted.width, 180), 260), height: max(fitted.height, 36))
+            host.preferredContentSize = size
+            popover.contentSize = size
+            guard shown, anchor.window != nil else {
+                if popover.isShown { popover.performClose(nil) }
+                return
+            }
+            if !popover.isShown {
+                popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+            }
+        }
+    }
+}
+
+/// Slack mark beside New Note. A click backs up every note. The ring turns while that pass runs.
+private struct SlackBackupCircle: View {
+    var fill: Color
+    var runningFill: Color
+
+    @ObservedObject private var backup = SlackBackupController.shared
+    @State private var hovering = false
+
+    var body: some View {
+        Button {
+            backup.toggle()
+        } label: {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !backup.running)) { context in
+                let turn = backup.running
+                    ? context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1) * 360
+                    : 0
+                ZStack {
+                    Circle().fill(backup.running ? runningFill : fill)
+                    Image("Slack")
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .frame(width: 13, height: 13)
+                    if backup.running {
+                        Circle()
+                            .trim(from: 0, to: 0.72)
+                            .stroke(Color.primary.opacity(0.72), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                            .rotationEffect(.degrees(turn))
+                            .padding(1)
+                    }
+                }
+                .frame(width: 28, height: 28)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(backup.running ? "Stop Slack canvas sync" : "Slack canvas sync")
+        .onHover { hovering = $0 }
+        .background {
+            HoverSystemPopover(shown: hovering, content: popoverBody)
+        }
+    }
+
+    private var popoverBody: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Slack canvas sync")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.primary)
+            if backup.running {
+                Text("Backing up \(backup.index) of \(backup.total)")
+                Text(backup.currentTitle.isEmpty ? "Notes" : backup.currentTitle)
+                Text("Click to stop")
+            } else {
+                Text("Every note with a summary or a transcript.")
+            }
+            if !backup.lastSyncSentence.isEmpty {
+                Text(backup.lastSyncSentence)
+            }
+        }
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .frame(width: 220, alignment: .leading)
+        .padding(12)
+    }
+}
+
 private struct Sidebar: View {
     @ObservedObject var store: SessionStore
     @ObservedObject var search: SearchController
@@ -3126,24 +3245,42 @@ private struct Sidebar: View {
                     }
                 }
         }
+        .onAppear { SlackBackupController.shared.bind(store) }
         .overlay(alignment: .bottom) {
-            Button(action: onNewNote) {
-                HStack(spacing: 6) {
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 12, weight: .medium))
-                    Text("New Note")
-                        .font(.system(size: 13, weight: .medium))
+            HStack(spacing: 8) {
+                Button(action: onNewNote) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "square.and.pencil")
+                            .font(.system(size: 12, weight: .medium))
+                        Text("New Note")
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 5)
+                    .background(newNoteFill, in: Capsule())
                 }
-                .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 5)
-                .background(newNoteFill, in: Capsule())
+                .buttonStyle(.plain)
+                .help("New Note")
+                if slackBackupVisible {
+                    SlackBackupCircle(fill: newNoteFill, runningFill: backupRunningFill)
+                }
             }
-            .buttonStyle(.plain)
-            .help("New Note")
             .padding(.horizontal, 10)
             .padding(.bottom, 10)
         }
+    }
+
+    @AppStorage(SlackMCP.fullBackupKey) private var slackFullBackup = false
+    @ObservedObject private var slackAuth = SlackMCPController.shared
+
+    /// The circle sits beside New Note only while a full backup can run.
+    private var slackBackupVisible: Bool {
+        slackFullBackup && slackAuth.connectedLabel != nil
+    }
+
+    private var backupRunningFill: Color {
+        colorScheme == .dark ? Color(white: 0.46) : Color(white: 0.97)
     }
 
     /// Solid pill. The list fades out behind it instead of a bar.
@@ -7915,10 +8052,15 @@ private struct SavedSessionView: View {
         Task {
             defer { SlackCanvasActivity.shared.set(.idle) }
             do {
+                let attendees = await SlackCanvasPush.attendeeMarkdown(on: fileURL, store: store)
+                let links = await SlackCanvasPush.canvasLinks(on: fileURL, store: store)
+                let name = SlackCanvasPush.canvasName(for: fileURL, store: store)
+                let when = SlackCanvasPush.meetingDateLine(for: fileURL, store: store)
                 if let existingURL, let existingID {
                     let opened = try await SlackCanvasPush.prepareOpen(
-                        id: existingID, url: existingURL, title: title,
-                        notes: note, transcript: transcript, tasks: taskItems, storedHash: storedHash)
+                        id: existingID, url: existingURL, title: name,
+                        notes: note, transcript: transcript, tasks: taskItems,
+                        attendees: attendees, links: links, when: when, storedHash: storedHash)
                     store.setSlackCanvas(id: opened.id, url: opened.url.absoluteString,
                                          hash: opened.hash, on: fileURL)
                     slackCanvasURL = opened.url.absoluteString
@@ -7931,8 +8073,8 @@ private struct SavedSessionView: View {
                 } else {
                     SlackCanvasActivity.shared.set(.creating)
                     let created = try await SlackCanvasPush.create(
-                        title: title, notes: note, transcript: transcript, tasks: taskItems)
-                    let hash = SlackCanvasPush.contentHash(title: title, notes: note, transcript: transcript, tasks: taskItems)
+                        title: name, notes: note, transcript: transcript, tasks: taskItems, attendees: attendees, links: links, when: when)
+                    let hash = SlackCanvasPush.contentHash(title: name, notes: note, transcript: transcript, tasks: taskItems, attendees: attendees, links: links, when: when)
                     store.setSlackCanvas(id: created.id, url: created.url.absoluteString,
                                          hash: hash, on: fileURL)
                     slackCanvasURL = created.url.absoluteString

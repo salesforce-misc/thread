@@ -150,6 +150,7 @@ final class SeriesSummaryRequest: NSObject {
 struct CalendarNoteInfo: Equatable {
     var start: Date
     var people: [String]
+    var emails: [String] = []
 
     var dayLabel: String {
         if Calendar.current.isDateInToday(start) { return "Today" }
@@ -462,7 +463,7 @@ final class SessionStore: ObservableObject {
     /// A note for a calendar Join: the event title is the file name, and the
     /// header remembers when it was and who was invited.
     @discardableResult
-    func createEventNote(title: String, start: Date, people: [String]) -> URL? {
+    func createEventNote(title: String, start: Date, people: [String], emails: [String] = []) -> URL? {
         guard let folder = ensureSaveFolder() else { return nil }
         let url = uniqueURL(base: sanitize(title), in: folder)
         let name = url.deletingPathExtension().lastPathComponent
@@ -471,7 +472,7 @@ final class SessionStore: ObservableObject {
         if let languages = Self.languagesComment(NoteLanguages.lastUsed()) {
             comment += languages + "\n"
         }
-        comment += Self.eventComment(start: start, people: people) + "\n"
+        comment += Self.eventComment(start: start, people: people, emails: emails) + "\n"
         if let notes = markdown.range(of: "## Notes") {
             markdown.insert(contentsOf: comment, at: notes.lowerBound)
         } else {
@@ -1395,10 +1396,11 @@ final class SessionStore: ObservableObject {
         }.joined(separator: "\n")
     }
 
-    nonisolated static func eventComment(start: Date, people: [String]) -> String {
+    nonisolated static func eventComment(start: Date, people: [String], emails: [String] = []) -> String {
         let payload: [String: Any] = [
             "start": ISO8601DateFormatter().string(from: start),
-            "people": people
+            "people": people,
+            "emails": emails
         ]
         let json = (try? JSONSerialization.data(withJSONObject: payload))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
@@ -1420,7 +1422,24 @@ final class SessionStore: ObservableObject {
               let start = ISO8601DateFormatter().date(from: raw)
         else { return nil }
         let people = object["people"] as? [String] ?? []
-        return CalendarNoteInfo(start: start, people: people)
+        let emails = object["emails"] as? [String] ?? []
+        return CalendarNoteInfo(start: start, people: people, emails: emails)
+    }
+
+    /// Addresses stored on the note, plus any attendee line that is already an email.
+    func attendeeEmails(of url: URL) -> [String] {
+        guard let text = try? String(contentsOf: url, encoding: .utf8),
+              let info = Self.eventInfo(in: text) else { return [] }
+        var seen = Set<String>()
+        var emails: [String] = []
+        func add(_ raw: String) {
+            let email = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard email.contains("@"), email.contains("."), seen.insert(email).inserted else { return }
+            emails.append(email)
+        }
+        info.emails.forEach(add)
+        info.people.forEach(add)
+        return emails
     }
 
     func seriesFileURL(title: String, in folder: URL) -> URL {

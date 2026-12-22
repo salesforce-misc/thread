@@ -59,6 +59,8 @@ struct ThreadApp: App {
                 .environmentObject(notesSync)
                 .environmentObject(glossary)
                 .task {
+                    SlackBackupController.shared.bind(store)
+                    SlackBackupController.shared.arm()
                     DictationNotchSession.shared.installHotkey()
                     meetings.endActiveRecording = { capture.stop() }
                     meetings.recordingIsActive = { capture.isActive }
@@ -70,7 +72,8 @@ struct ThreadApp: App {
                         guard let url = store.createEventNote(
                             title: event.title,
                             start: event.start,
-                            people: event.people
+                            people: event.people,
+                            emails: event.emails
                         ) else { return }
                         capture.appendTarget = url
                         capture.appendBaseTranscript = store.rawTranscript(of: url)

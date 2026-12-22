@@ -42,6 +42,8 @@ struct CalendarEventItem: Identifiable, Equatable {
     let allDay: Bool
     let notes: AttributedString
     let participants: [String]
+    /// Mailbox addresses from the calendar invite, when Calendar has one.
+    let participantEmails: [String]
     let join: CalendarJoin?
 
     /// Time under the title. A live event prefixes this with “Now”.
@@ -369,6 +371,7 @@ final class AppleCalendarController: ObservableObject {
             allDay: event.isAllDay,
             notes: richNotes(event.notes),
             participants: participantNames(event),
+            participantEmails: participantEmails(event),
             join: meetingJoin(event)
         )
     }
@@ -626,6 +629,32 @@ final class AppleCalendarController: ObservableObject {
         add(event.organizer)
         for person in event.attendees ?? [] { add(person) }
         return names
+    }
+
+    /// Addresses Slack can match to a user. Rooms and the signed-in person stay out.
+    private static func participantEmails(_ event: EKEvent) -> [String] {
+        var emails: [String] = []
+        var seen = Set<String>()
+        func add(_ person: EKParticipant?) {
+            guard let person, !person.isCurrentUser else { return }
+            if person.participantType == .room || person.participantType == .resource { return }
+            guard let email = mailbox(person), seen.insert(email).inserted else { return }
+            emails.append(email)
+        }
+        add(event.organizer)
+        for person in event.attendees ?? [] { add(person) }
+        return emails
+    }
+
+    private static func mailbox(_ person: EKParticipant) -> String? {
+        guard person.url.scheme?.lowercased() == "mailto" else { return nil }
+        let mail = person.url.absoluteString
+            .replacingOccurrences(of: "mailto:", with: "", options: .caseInsensitive)
+            .removingPercentEncoding?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        guard mail.contains("@"), mail.contains(".") else { return nil }
+        return mail
     }
 
     private static func displayName(_ person: EKParticipant) -> String {

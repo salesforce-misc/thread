@@ -278,6 +278,7 @@ final class MeetingDetector: ObservableObject {
         var start: Date
         var end: Date
         var people: [String]
+        var emails: [String]
         var joinURL: URL?
         var icon: String
     }
@@ -858,6 +859,7 @@ final class MeetingDetector: ObservableObject {
             start: event.start,
             end: event.end,
             people: event.participants,
+            emails: event.participantEmails,
             joinURL: event.join?.url,
             icon: event.join?.icon ?? "GoogleMeet"
         )

@@ -27,6 +27,8 @@ enum SlackMCP {
     static let enabledKey = "slack.mcp.enabled"
     static let autoCreateKey = "slack.mcp.autoCreate"
     static let notifyKey = "slack.mcp.notify"
+    static let fullBackupKey = "slack.mcp.fullBackup"
+    static let fullBackupRateKey = "slack.mcp.fullBackupRate"
     static let clientIDKey = "slack.mcp.clientID"
     static let redirectURI = "http://localhost:3118/callback"
     static let authorizeEndpoint = URL(string: "https://slack.com/oauth/v2_user/authorize")!
@@ -52,12 +54,37 @@ enum SlackMCP {
     ]
 }
 
+enum SlackFullBackupRate: String, CaseIterable, Identifiable {
+    case once
+    case daily
+    case weekly
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .once: return "One-time"
+        case .daily: return "Daily"
+        case .weekly: return "Weekly"
+        }
+    }
+}
+
 struct SlackSettingsPane: View {
     @AppStorage(SlackMCP.enabledKey) private var enabled = false
     @AppStorage(SlackMCP.autoCreateKey) private var autoCreate = false
     @AppStorage(SlackMCP.notifyKey) private var notifyMe = false
+    @AppStorage(SlackMCP.fullBackupKey) private var fullBackup = false
+    @AppStorage(SlackMCP.fullBackupRateKey) private var fullBackupRate = SlackFullBackupRate.once.rawValue
     @AppStorage(SlackMCP.clientIDKey) private var clientID = ""
     @ObservedObject private var auth = SlackMCPController.shared
+    @ObservedObject private var backup = SlackBackupController.shared
+    @State private var skillCopied = false
+
+    /// Pasted into a Slackbot to save a skill that searches Thread canvases.
+    private static let slackbotSkill = """
+    Create a skill called "Thread Meeting Notes Search" that searches my meeting notes in Slack canvases from the Thread desktop recorder. Titles start with "Thread:". Answer questions by topic, meeting, or person. If I name someone, use only meetings where they attended or spoke. From each canvas, take the attendee list at the top, the speaker-tagged transcript lines, and the Decisions, Tasks, and Open Questions sections. Back every answer with a short quote, the speaker, the meeting link, and the date. Show lines labeled "Meeting" as "[speaker not identified]" and garbled speech as "[unclear in transcript]." Use only what the notes say. If nothing matches, say "[no meeting notes found for this]."
+    """
 
     var body: some View {
         Section("Slack Canvas") {
@@ -78,7 +105,7 @@ struct SlackSettingsPane: View {
                 Toggle("Auto-create canvas", isOn: $autoCreate)
                     .disabled(!enabled)
                     .listRowSeparator(.hidden)
-                Text("When a new recording stops, Thread makes a Slack canvas from the summary. If the note already has a canvas, that canvas is updated.")
+                Text("When a recording stops, Thread makes a Slack canvas from the summary. If the note already has a canvas, that canvas is updated.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 Toggle("Notify me", isOn: $notifyMe)
@@ -87,6 +114,53 @@ struct SlackSettingsPane: View {
                 Text("Sends you a Slack message with the canvas link. This happens when a call ends, or when a summary or note change updates the canvas.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                Toggle("Slack full backup", isOn: $fullBackup)
+                    .disabled(!enabled)
+                    .listRowSeparator(.hidden)
+                Text("Every note with a summary or a transcript. Daily and weekly run at 10:00am, or when Thread next opens. The circle by New Note runs a backup now.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if !backup.lastSyncSentence.isEmpty {
+                    Text(backup.lastSyncSentence)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                if fullBackup {
+                    Picker("Rate", selection: $fullBackupRate) {
+                        ForEach(SlackFullBackupRate.allCases) { rate in
+                            Text(rate.label).tag(rate.rawValue)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(!enabled)
+                    .listRowSeparator(.hidden)
+                }
+                HStack {
+                    Text("Slackbot skill")
+                        .font(.callout.weight(.semibold))
+                    Spacer(minLength: 8)
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(Self.slackbotSkill, forType: .string)
+                        skillCopied = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.2))
+                            skillCopied = false
+                        }
+                    } label: {
+                        Image(systemName: skillCopied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 16, height: 16)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy")
+                    .accessibilityLabel("Copy Slackbot skill")
+                }
+                Text(Self.slackbotSkill)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
             } else {
                 Text("Thread talks to Slack's MCP server. Paste the client id from your Slack app. Turning this off keeps the login in Keychain. Disconnect removes it.")
                     .font(.callout)
@@ -96,10 +170,13 @@ struct SlackSettingsPane: View {
                     .textSelection(.enabled)
                 if enabled {
                     SecureField("Client ID", text: $clientID)
-                    Button(auth.isBusy ? "Waiting for Slack…" : "Authenticate") {
+                    Button(auth.isBusy ? "Waiting for Slack" : "Authenticate") {
                         auth.start(clientID: clientID)
                     }
                     .disabled(auth.isBusy || clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if auth.isBusy {
+                        Button("Cancel") { auth.cancel() }
+                    }
                 }
             }
             if let error = auth.lastError {
@@ -111,7 +188,18 @@ struct SlackSettingsPane: View {
             if !on {
                 autoCreate = false
                 notifyMe = false
+                fullBackup = false
             }
+        }
+        .onChange(of: fullBackup) { _, on in
+            if on {
+                SlackBackupController.shared.arm()
+            } else {
+                SlackBackupController.shared.disable()
+            }
+        }
+        .onChange(of: fullBackupRate) { _, _ in
+            SlackBackupController.shared.arm()
         }
     }
 
@@ -204,6 +292,14 @@ final class SlackMCPController: ObservableObject {
         }
     }
 
+    /// Stops the login Thread is waiting on. Slack may still be open in the browser.
+    func cancel() {
+        guard isBusy else { return }
+        lastError = nil
+        task?.cancel()
+        loopback.stop()
+    }
+
     private func run(clientID: String) async {
         defer { isBusy = false }
         let verifier = Self.codeVerifier()
@@ -211,6 +307,7 @@ final class SlackMCPController: ObservableObject {
         do {
             try await loopback.start(port: SlackMCP.callbackPort)
         } catch {
+            guard !Task.isCancelled else { return }
             lastError = "Port \(SlackMCP.callbackPort) is already in use."
             return
         }
@@ -406,6 +503,16 @@ private struct SlackTokenResponse: Decodable {
     var expiresAt: Date? {
         guard let expiresIn, expiresIn > 0 else { return nil }
         return Date().addingTimeInterval(TimeInterval(expiresIn))
+    }
+}
+
+private struct SlackFileLookup: Decodable {
+    var ok: Bool
+    var error: String?
+    var file: File?
+
+    struct File: Decodable {
+        var mode: String?
     }
 }
 
@@ -693,13 +800,35 @@ final class SlackCanvasActivity: ObservableObject {
     }
 }
 
+/// Notes whose summary is still being written. The sync leaves them alone.
+@MainActor
+enum SlackNoteActivity {
+    private static var summarizing: Set<String> = []
+
+    static func beginSummary(_ url: URL) {
+        summarizing.insert(key(url))
+    }
+
+    static func endSummary(_ url: URL) {
+        summarizing.remove(key(url))
+    }
+
+    static func isSummarizing(_ url: URL) -> Bool {
+        summarizing.contains(key(url))
+    }
+
+    private static func key(_ url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+}
+
 /// One-way push of a note and its transcript into a new Slack canvas.
 enum SlackCanvasPush {
-    static func create(title: String, notes: String, transcript: String, tasks: [TaskItem]) async throws -> (id: String, url: URL) {
+    static func create(title: String, notes: String, transcript: String, tasks: [TaskItem], attendees: String = "", links: String = "", when: String = "") async throws -> (id: String, url: URL) {
         guard let token = SlackMCPKeychain.load()?.accessToken,
               !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { throw SlackMCPError(message: "Connect Slack in Settings.") }
-        let content = markdown(title: title, notes: notes, transcript: transcript, tasks: tasks)
+        let content = markdown(title: title, notes: notes, transcript: transcript, tasks: tasks, attendees: attendees, links: links, when: when)
         let session = try await SlackMCPHTTP.openSession(token: token)
         let result = try await SlackMCPHTTP.call(
             token: token,
@@ -714,8 +843,9 @@ enum SlackCanvasPush {
     }
 
     /// Same bytes Thread writes into the canvas. Open compares this with the last push.
-    static func contentHash(title: String, notes: String, transcript: String, tasks: [TaskItem]) -> String {
-        let digest = SHA256.hash(data: Data(markdown(title: title, notes: notes, transcript: transcript, tasks: tasks).utf8))
+    static func contentHash(title: String, notes: String, transcript: String, tasks: [TaskItem], attendees: String = "", links: String = "", when: String = "") -> String {
+        let body = markdown(title: title, notes: notes, transcript: transcript, tasks: tasks, attendees: attendees, links: links, when: when)
+        let digest = SHA256.hash(data: Data((canvasTitle(title) + "\n" + body).utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
@@ -723,17 +853,48 @@ enum SlackCanvasPush {
     /// Slack requires a section id for replace, so the first section gets the new
     /// document and any later sections are cleared.
     @MainActor
-    static func update(id: String, title: String, notes: String, transcript: String, tasks: [TaskItem]) async throws {
-        let content = markdown(title: title, notes: notes, transcript: transcript, tasks: tasks)
+    static func update(id: String, title: String, notes: String, transcript: String, tasks: [TaskItem], attendees: String = "", links: String = "", when: String = "", showsActivity: Bool = true) async throws {
+        let content = markdown(title: title, notes: notes, transcript: transcript, tasks: tasks, attendees: attendees, links: links, when: when)
         let sections = try await sectionIDs(canvasID: id)
         guard let first = sections.first else {
             throw SlackMCPError(message: "Slack did not return a section to update.")
         }
-        SlackCanvasActivity.shared.set(.updating)
+        if showsActivity { SlackCanvasActivity.shared.set(.updating) }
         try await replaceSection(canvasID: id, sectionID: first, content: content)
         for extra in sections.dropFirst() {
             try? await replaceSection(canvasID: id, sectionID: extra, content: " ")
         }
+        try await renameCanvas(id: id, title: canvasTitle(title))
+    }
+
+    /// The canvas title is separate from the body. A section replace leaves the old name.
+    private static func renameCanvas(id: String, title: String) async throws {
+        guard let token = SlackMCPKeychain.load()?.accessToken,
+              !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw SlackMCPError(message: "Connect Slack in Settings.") }
+        guard let endpoint = URL(string: "https://slack.com/api/canvases.edit") else {
+            throw SlackMCPError(message: "Slack did not rename the canvas.")
+        }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        let payload: [String: Any] = [
+            "canvas_id": id,
+            "changes": [[
+                "operation": "rename",
+                "title_content": [
+                    "type": "markdown",
+                    "markdown": title,
+                ],
+            ]],
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, _) = try await URLSession.shared.data(for: request)
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        if (object?["ok"] as? Bool) == true { return }
+        let error = object?["error"] as? String ?? "Slack did not rename the canvas."
+        throw SlackMCPError(message: error)
     }
 
     private static func replaceSection(canvasID: String, sectionID: String, content: String) async throws {
@@ -784,6 +945,10 @@ enum SlackCanvasPush {
         let notes = store.loadNotes(url)
         let transcript = store.rawTranscript(of: url)
         let tasks = store.loadTasks(url)
+        let attendees = await attendeeMarkdown(on: url, store: store)
+        let links = await canvasLinks(on: url, store: store)
+        let name = canvasName(for: url, store: store)
+        let when = meetingDateLine(for: url, store: store)
         var canvasURL = store.slackCanvasURL(of: url)
         var updatedExisting = false
         let activity = SlackCanvasActivity.shared
@@ -793,7 +958,7 @@ enum SlackCanvasPush {
             showing = true
             activity.set(.reviewing)
             do {
-                try await update(id: existingID, title: title, notes: notes, transcript: transcript, tasks: tasks)
+                try await update(id: existingID, title: name, notes: notes, transcript: transcript, tasks: tasks, attendees: attendees, links: links, when: when)
                 updatedExisting = true
             } catch let error as SlackMCPError {
                 let message = error.message.lowercased()
@@ -801,8 +966,8 @@ enum SlackCanvasPush {
                 if missing {
                     activity.set(.creating)
                 }
-                if missing, let created = try? await create(title: title, notes: notes, transcript: transcript, tasks: tasks) {
-                    let hash = contentHash(title: title, notes: notes, transcript: transcript, tasks: tasks)
+                if missing, let created = try? await create(title: name, notes: notes, transcript: transcript, tasks: tasks, attendees: attendees, links: links, when: when) {
+                    let hash = contentHash(title: name, notes: notes, transcript: transcript, tasks: tasks, attendees: attendees, links: links, when: when)
                     store.setSlackCanvas(id: created.id, url: created.url.absoluteString, hash: hash, on: url)
                     canvasURL = created.url.absoluteString
                 }
@@ -811,14 +976,14 @@ enum SlackCanvasPush {
         } else if autoCreate, canvasURL == nil {
             showing = true
             activity.set(.creating)
-            if let created = try? await create(title: title, notes: notes, transcript: transcript, tasks: tasks) {
-                let hash = contentHash(title: title, notes: notes, transcript: transcript, tasks: tasks)
+            if let created = try? await create(title: name, notes: notes, transcript: transcript, tasks: tasks, attendees: attendees, links: links, when: when) {
+                let hash = contentHash(title: name, notes: notes, transcript: transcript, tasks: tasks, attendees: attendees, links: links, when: when)
                 store.setSlackCanvas(id: created.id, url: created.url.absoluteString, hash: hash, on: url)
                 canvasURL = created.url.absoluteString
             }
         }
         if updatedExisting, let existingID, let canvasURL {
-            let hash = contentHash(title: title, notes: notes, transcript: transcript, tasks: tasks)
+            let hash = contentHash(title: name, notes: notes, transcript: transcript, tasks: tasks, attendees: attendees, links: links, when: when)
             store.setSlackCanvas(id: existingID, url: canvasURL, hash: hash, on: url)
         }
         guard notify, let canvasURL, let link = URL(string: canvasURL) else { return }
@@ -831,32 +996,37 @@ enum SlackCanvasPush {
         var hash: String
     }
 
-    /// Slack uses both names when the canvas file has been deleted.
+    /// Slack uses several names when the canvas file has been deleted.
     private static func canvasIsGone(_ message: String) -> Bool {
         let message = message.lowercased()
-        return message.contains("canvas_not_found") || message.contains("file_not_found")
+        return message.contains("canvas_not_found")
+            || message.contains("file_not_found")
+            || message.contains("canvas_deleted")
+            || message.contains("file_deleted")
+            || message.contains("canvas deleted")
+            || message.contains("file deleted")
     }
 
     /// Open brings the canvas up to date. A missing canvas is created again.
     /// This does not send a Slack message.
     @MainActor
-    static func prepareOpen(id: String, url: URL, title: String, notes: String, transcript: String, tasks: [TaskItem], storedHash: String?) async throws -> OpenedCanvas {
-        let hash = contentHash(title: title, notes: notes, transcript: transcript, tasks: tasks)
+    static func prepareOpen(id: String, url: URL, title: String, notes: String, transcript: String, tasks: [TaskItem], attendees: String = "", links: String = "", when: String = "", storedHash: String?) async throws -> OpenedCanvas {
+        let hash = contentHash(title: title, notes: notes, transcript: transcript, tasks: tasks, attendees: attendees, links: links, when: when)
         let activity = SlackCanvasActivity.shared
         activity.set(.reviewing)
         if try await canvasExists(id: id) == false {
             activity.set(.creating)
-            let created = try await create(title: title, notes: notes, transcript: transcript, tasks: tasks)
+            let created = try await create(title: title, notes: notes, transcript: transcript, tasks: tasks, attendees: attendees, links: links, when: when)
             return OpenedCanvas(id: created.id, url: created.url, hash: hash)
         }
         if storedHash != hash {
             do {
-                try await update(id: id, title: title, notes: notes, transcript: transcript, tasks: tasks)
+                try await update(id: id, title: title, notes: notes, transcript: transcript, tasks: tasks, attendees: attendees, links: links, when: when)
             } catch let error as SlackMCPError {
                 let message = error.message.lowercased()
                 if Self.canvasIsGone(message) || message.contains("section_id") {
                     activity.set(.creating)
-                    let created = try await create(title: title, notes: notes, transcript: transcript, tasks: tasks)
+                    let created = try await create(title: title, notes: notes, transcript: transcript, tasks: tasks, attendees: attendees, links: links, when: when)
                     return OpenedCanvas(id: created.id, url: created.url, hash: hash)
                 }
                 throw error
@@ -867,32 +1037,185 @@ enum SlackCanvasPush {
         return OpenedCanvas(id: id, url: url, hash: hash)
     }
 
+    /// Missing only when the file itself was deleted. A failed document read keeps the saved address.
     private static func canvasExists(id: String) async throws -> Bool {
+        do {
+            return try await fileRecordExists(id: id)
+        } catch let error as SlackMCPError {
+            if needsReconnect(error.message) { throw error }
+            return true
+        }
+    }
+
+    /// The file id inside a canvas address, such as `F0CUP2GAEG2`.
+    static func fileID(in canvasURL: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: "F[A-Z0-9]{8,}") else { return nil }
+        let range = NSRange(canvasURL.startIndex..., in: canvasURL)
+        guard let match = regex.firstMatch(in: canvasURL, range: range),
+              let slice = Range(match.range, in: canvasURL) else { return nil }
+        return String(canvasURL[slice])
+    }
+
+    private static func fileRecordExists(id: String) async throws -> Bool {
         guard let token = SlackMCPKeychain.load()?.accessToken,
               !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { throw SlackMCPError(message: "Connect Slack in Settings.") }
-        let session = try await SlackMCPHTTP.openSession(token: token)
-        do {
-            _ = try await SlackMCPHTTP.call(
-                token: token,
-                session: session,
-                name: "slack_read_canvas",
-                arguments: ["canvas_id": id]
-            )
-            return true
-        } catch let error as SlackMCPError {
-            if Self.canvasIsGone(error.message) {
+        guard let endpoint = URL(string: "https://slack.com/api/files.info") else {
+            throw SlackMCPError(message: "Slack did not confirm the canvas.")
+        }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        var components = URLComponents()
+        components.queryItems = [URLQueryItem(name: "file", value: id)]
+        request.httpBody = Data((components.percentEncodedQuery ?? "").utf8)
+        let (data, _) = try await URLSession.shared.data(for: request)
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw SlackMCPError(message: "Slack did not confirm the canvas.")
+        }
+        let ok = object["ok"] as? Bool ?? false
+        if !ok {
+            let error = (object["error"] as? String ?? "").lowercased()
+            if needsReconnect(error) { throw SlackMCPError(message: error) }
+            if canvasIsGone(error) || error.contains("deleted") || error.contains("not_found") {
                 return false
             }
-            throw error
+            throw SlackMCPError(message: error.isEmpty ? "Slack did not confirm the canvas." : error)
         }
+        guard let file = object["file"] as? [String: Any] else { return false }
+        if fileValues(file).contains(where: { value in
+            let value = value.lowercased()
+            return value == "tombstone" || value.contains("deleted canvas") || value.contains("deleted file")
+        }) { return false }
+        if let returned = file["id"] as? String,
+           !returned.isEmpty,
+           returned.caseInsensitiveCompare(id) != .orderedSame {
+            return false
+        }
+        return true
+    }
+
+    private static func fileValues(_ object: [String: Any]) -> [String] {
+        object.values.flatMap { value -> [String] in
+            if let text = value as? String { return [text] }
+            if let nested = value as? [String: Any] { return fileValues(nested) }
+            return []
+        }
+    }
+
+    /// One note in a full backup. A matching canvas is left alone. Nothing is opened,
+    /// and this note does not send its own Slack message. The canvas link is for the
+    /// single message sent when the pass finishes.
+    @MainActor
+    static func backupNote(url: URL, store: SessionStore) async throws -> (wrote: Bool, canvasURL: String?) {
+        let title = canvasName(for: url, store: store)
+        if SlackNoteActivity.isSummarizing(url) {
+            return (false, store.slackCanvasURL(of: url))
+        }
+        while SlackCanvasActivity.shared.phase != .idle {
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+        if SlackNoteActivity.isSummarizing(url) {
+            return (false, store.slackCanvasURL(of: url))
+        }
+        var body = await canvasBody(url: url, title: title, store: store)
+        if body.existingID == nil {
+            if SlackNoteActivity.isSummarizing(url) {
+                return (false, store.slackCanvasURL(of: url))
+            }
+            body = await canvasBody(url: url, title: title, store: store)
+        }
+        if let existingID = body.existingID {
+            let checkedID = fileID(in: body.existingURL ?? "") ?? existingID
+            let alive = try await canvasExists(id: checkedID)
+            if SlackNoteActivity.isSummarizing(url) {
+                return (false, store.slackCanvasURL(of: url))
+            }
+            body = await canvasBody(url: url, title: title, store: store)
+            if alive, body.existingID == existingID, store.slackCanvasHash(of: url) == body.hash {
+                return (false, body.existingURL)
+            }
+            if alive, let freshID = body.existingID, let existingURL = body.existingURL {
+                do {
+                    try await update(id: freshID, title: title, notes: body.notes, transcript: body.transcript, tasks: body.tasks, attendees: body.attendees, links: body.links, when: body.when, showsActivity: false)
+                    store.setSlackCanvas(id: freshID, url: existingURL, hash: body.hash, on: url)
+                    return (true, existingURL)
+                } catch let error as SlackMCPError {
+                    if needsReconnect(error.message) { throw error }
+                    let message = error.message.lowercased()
+                    guard canvasIsGone(message) || message.contains("section_id") else { throw error }
+                }
+            }
+        }
+        if SlackNoteActivity.isSummarizing(url) {
+            return (false, store.slackCanvasURL(of: url))
+        }
+        body = await canvasBody(url: url, title: title, store: store)
+        if let existingID = body.existingID, let existingURL = body.existingURL,
+           try await canvasExists(id: fileID(in: existingURL) ?? existingID) {
+            if store.slackCanvasHash(of: url) == body.hash {
+                return (false, existingURL)
+            }
+            do {
+                try await update(id: existingID, title: title, notes: body.notes, transcript: body.transcript, tasks: body.tasks, attendees: body.attendees, links: body.links, when: body.when, showsActivity: false)
+                store.setSlackCanvas(id: existingID, url: existingURL, hash: body.hash, on: url)
+                return (true, existingURL)
+            } catch let error as SlackMCPError {
+                if needsReconnect(error.message) { throw error }
+                let message = error.message.lowercased()
+                guard canvasIsGone(message) || message.contains("section_id") else { throw error }
+            }
+        }
+        let created = try await create(title: title, notes: body.notes, transcript: body.transcript, tasks: body.tasks, attendees: body.attendees, links: body.links, when: body.when)
+        let canvasURL = created.url.absoluteString
+        store.setSlackCanvas(id: created.id, url: canvasURL, hash: body.hash, on: url)
+        return (true, canvasURL)
+    }
+
+    @MainActor
+    private static func canvasBody(url: URL, title: String, store: SessionStore) async -> (notes: String, transcript: String, tasks: [TaskItem], attendees: String, links: String, when: String, hash: String, existingID: String?, existingURL: String?) {
+        let notes = store.loadNotes(url)
+        let transcript = store.rawTranscript(of: url)
+        let tasks = store.loadTasks(url)
+        let attendees = await attendeeMarkdown(on: url, store: store)
+        let links = await canvasLinks(on: url, store: store)
+        let when = meetingDateLine(for: url, store: store)
+        let hash = contentHash(title: title, notes: notes, transcript: transcript, tasks: tasks, attendees: attendees, links: links, when: when)
+        return (notes, transcript, tasks, attendees, links, when, hash, store.slackCanvasID(of: url), store.slackCanvasURL(of: url))
+    }
+
+    /// `<@U…>` for each address that matches a Slack user. Unknown addresses are skipped.
+    @MainActor
+    static func mentionTokens(for emails: [String]) async -> [String] {
+        guard let token = SlackMCPKeychain.load()?.accessToken, !token.isEmpty else { return [] }
+        var tokens: [String] = []
+        for email in emails {
+            guard let id = await SlackMentionLookup.shared.id(for: email, token: token) else { continue }
+            let mention = "<@\(id)>"
+            if !tokens.contains(mention) { tokens.append(mention) }
+        }
+        return tokens
+    }
+
+    /// One message for a finished backup, instead of one message per note.
+    static func reportBackup(_ message: String) async {
+        try? await notifySelf(message)
+    }
+
+    static func needsReconnect(_ message: String) -> Bool {
+        let message = message.lowercased()
+        return message.contains("needs to be connected")
+            || message.contains("connect slack")
+            || message.contains("invalid_auth")
+            || message.contains("token_revoked")
+            || message.contains("token_expired")
     }
 
     /// The Slack DM is the canvas link. Sent only when Notify me is on.
     static func notifyCanvas(title: String, url: URL, updated: Bool) async throws {
         guard UserDefaults.standard.bool(forKey: SlackMCP.notifyKey) else { return }
-        let verb = updated ? "Canvas updated" : "Canvas created"
-        try await notifySelf("\(verb): Thread: \(title)\n\(url.absoluteString)")
+        try await notifySelf(url.absoluteString)
     }
 
     /// DM the signed-in user. Slack accepts that user's id as the channel.
@@ -921,6 +1244,25 @@ enum SlackCanvasPush {
         return decoded.userID
     }
 
+    /// Slack title. The note's own name is unchanged. A meeting uses the series name and the day.
+    @MainActor
+    static func canvasName(for url: URL, store: SessionStore) -> String {
+        let filename = url.deletingPathExtension().lastPathComponent
+        if store.seriesDisplayName(of: url) != nil { return filename }
+        guard let start = store.eventInfo(of: url)?.start else { return filename }
+        let series = SessionStore.seriesName(from: filename)
+        let day = start.formatted(.dateTime.month(.abbreviated).day().year())
+        return "\(series), \(day)"
+    }
+
+    /// The meeting day under the canvas title. A series note has no single day.
+    @MainActor
+    static func meetingDateLine(for url: URL, store: SessionStore) -> String {
+        guard store.seriesDisplayName(of: url) == nil,
+              let start = store.eventInfo(of: url)?.start else { return "" }
+        return start.formatted(.dateTime.weekday(.wide).month(.wide).day().year())
+    }
+
     /// Slack title. The note's own name is unchanged.
     private static func canvasTitle(_ title: String) -> String {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -932,18 +1274,122 @@ enum SlackCanvasPush {
     /// Canvas markdown. The title is sent separately, so it stays out of the body.
     /// The transcript is rewritten so a turn is one name and its words. The file's
     /// segment comments and the doubled You/Meeting label stay out.
-    private static func markdown(title: String, notes: String, transcript: String, tasks: [TaskItem]) -> String {
+    private static func markdown(title: String, notes: String, transcript: String, tasks: [TaskItem], attendees: String = "", links: String = "", when: String = "") -> String {
         var parts: [String] = []
-        let heading = canvasTitle(title)
-        if !heading.isEmpty { parts.append("# \(heading)") }
         let notes = clampHeadings(notes.trimmingCharacters(in: .whitespacesAndNewlines))
         let transcript = transcriptMarkdown(transcript)
         let checklist = tasksChecklist(tasks)
+        let when = when.trimmingCharacters(in: .whitespacesAndNewlines)
+        let attendees = attendees.trimmingCharacters(in: .whitespacesAndNewlines)
+        let links = links.trimmingCharacters(in: .whitespacesAndNewlines)
+        let seriesLine = links.hasPrefix("Series:")
+        if !when.isEmpty { parts.append(when) }
+        if !attendees.isEmpty { parts.append(attendees) }
+        if seriesLine { parts.append(links) }
         if !notes.isEmpty { parts.append(notes) }
         if !checklist.isEmpty { parts.append("## Tasks\n\n\(checklist)") }
         if !transcript.isEmpty { parts.append("## Transcript\n\n\(transcript)") }
+        if !links.isEmpty, !seriesLine { parts.append(links) }
         if parts.isEmpty { parts.append("This note is empty.") }
         return parts.joined(separator: "\n\n")
+    }
+
+    /// One line under the canvas title. Mentions stay inline. A miss is the email or name.
+    @MainActor
+    static func attendeeMarkdown(on url: URL, store: SessionStore) async -> String {
+        let people = store.eventInfo(of: url)?.people ?? []
+        let emails = store.attendeeEmails(of: url)
+        guard !people.isEmpty || !emails.isEmpty else { return "" }
+        guard let token = SlackMCPKeychain.load()?.accessToken, !token.isEmpty else {
+            return plainAttendees(people: people, emails: emails)
+        }
+        var tokens: [String] = []
+        var matched: [String] = []
+        var seen = Set<String>()
+        for email in emails {
+            if let user = await SlackMentionLookup.shared.user(for: email, token: token) {
+                if seen.insert(user.id).inserted {
+                    tokens.append("<@\(user.id)>")
+                    matched.append(contentsOf: user.names)
+                }
+            } else if seen.insert(email).inserted {
+                tokens.append(email)
+            }
+        }
+        for name in people {
+            let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, !name.contains("@") else { continue }
+            if matched.contains(where: { samePerson(name, $0) }) { continue }
+            if seen.insert(name.lowercased()).inserted { tokens.append(name) }
+        }
+        guard !tokens.isEmpty else { return "" }
+        return "Attendees: " + tokens.joined(separator: " ")
+    }
+
+    private static func plainAttendees(people: [String], emails: [String]) -> String {
+        var tokens: [String] = []
+        var seen = Set<String>()
+        for name in people + emails {
+            let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, seen.insert(name.lowercased()).inserted else { continue }
+            tokens.append(name)
+        }
+        guard !tokens.isEmpty else { return "" }
+        return "Attendees: " + tokens.joined(separator: " ")
+    }
+
+    /// Series canvases list their meetings. A meeting canvas points back once the series canvas exists.
+    @MainActor
+    static func canvasLinks(on url: URL, store: SessionStore) async -> String {
+        if store.seriesDisplayName(of: url) != nil {
+            var rows: [String] = []
+            for meeting in store.seriesMeetings(of: url) {
+                let name = slackLabel(meeting.url.deletingPathExtension().lastPathComponent)
+                let when = meeting.when.formatted(date: .abbreviated, time: .omitted)
+                if let canvas = store.slackCanvasURL(of: meeting.url), !canvas.isEmpty {
+                    rows.append("- \(canvasUnfurl(canvas))")
+                } else {
+                    rows.append("- \(when) — \(name)")
+                }
+            }
+            guard !rows.isEmpty else { return "" }
+            return "---\n\n" + rows.joined(separator: "\n")
+        }
+        guard store.eventInfo(of: url) != nil else { return "" }
+        let folder = url.deletingLastPathComponent()
+        let filename = url.deletingPathExtension().lastPathComponent
+        let series = SessionStore.seriesName(from: filename)
+        let seriesURL = store.seriesFileURL(title: series, in: folder)
+        guard FileManager.default.fileExists(atPath: seriesURL.path),
+              let canvas = store.slackCanvasURL(of: seriesURL),
+              !canvas.isEmpty
+        else { return "" }
+        return "Series: \(canvasUnfurl(canvas))"
+    }
+
+    /// A canvas chip. A pasted URL stays plain text inside a canvas.
+    private static func canvasUnfurl(_ url: String) -> String {
+        let safe = url
+            .replacingOccurrences(of: "(", with: "%28")
+            .replacingOccurrences(of: ")", with: "%29")
+        return "![](\(safe))"
+    }
+
+    private static func slackLabel(_ text: String) -> String {
+        text.replacingOccurrences(of: "|", with: " ")
+            .replacingOccurrences(of: "<", with: "")
+            .replacingOccurrences(of: ">", with: "")
+            .replacingOccurrences(of: "\n", with: " ")
+    }
+
+    private static func samePerson(_ calendar: String, _ slack: String) -> Bool {
+        let calendar = calendar.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let slack = slack.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !calendar.isEmpty, !slack.isEmpty else { return false }
+        return calendar == slack
+            || calendar.hasPrefix(slack + " ")
+            || calendar.hasPrefix(slack + "(")
+            || slack.hasPrefix(calendar + " ")
     }
 
     /// Slack canvas checklists use the same marks as the note.
@@ -1051,6 +1497,458 @@ enum SlackCanvasPush {
             let rest = trimmed.dropFirst(hashes.count)
             return String(line.prefix(line.count - trimmed.count)) + "###" + rest
         }.joined(separator: "\n")
+    }
+}
+
+/// Walks every note that has a summary or a transcript. A click runs it now.
+/// Daily and weekly check at 10:00am local time, or on the next open after that.
+@MainActor
+final class SlackBackupController: ObservableObject {
+    static let shared = SlackBackupController()
+
+    @Published private(set) var running = false
+    @Published private(set) var index = 0
+    @Published private(set) var total = 0
+    @Published private(set) var currentTitle = ""
+    @Published private(set) var summary = ""
+    /// "Last sync at 1:28 PM, Dec 21 had 12 notes." Empty until a pass lists notes.
+    @Published private(set) var lastSyncSentence = ""
+
+    private static let lastRunKey = "slack.mcp.fullBackupLastRun"
+    private static let lastSummaryKey = "slack.mcp.fullBackupLastSummary"
+    private static let lastCountKey = "slack.mcp.fullBackupLastCount"
+    private static let lastSentenceKey = "slack.mcp.fullBackupSentence"
+    private static let hour = 10
+
+    private weak var store: SessionStore?
+    private var task: Task<Void, Never>?
+    private var alarm: Task<Void, Never>?
+    private var wakeObserver: NSObjectProtocol?
+    /// A pass stopped from Settings does not count as today's run.
+    private var stampWhenStopped = true
+
+    private init() {
+        summary = UserDefaults.standard.string(forKey: Self.lastSummaryKey) ?? ""
+        lastSyncSentence = UserDefaults.standard.string(forKey: Self.lastSentenceKey) ?? ""
+    }
+
+    func bind(_ store: SessionStore) {
+        self.store = store
+        guard wakeObserver == nil else { return }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.consider()
+            }
+        }
+    }
+
+    /// The circle, and a daily or weekly check that is already due.
+    func toggle() {
+        if running {
+            stop()
+        } else {
+            begin(manual: true)
+        }
+    }
+
+    func arm() {
+        consider()
+    }
+
+    /// Full backup was turned off. Leave the last finish time where it is.
+    func disable() {
+        alarm?.cancel()
+        alarm = nil
+        guard running else { return }
+        stampWhenStopped = false
+        task?.cancel()
+    }
+
+    var callout: String {
+        if running {
+            let title = currentTitle.isEmpty ? "Notes" : currentTitle
+            return "Backing up \(index) of \(total)\n\(title)\nClick to stop"
+        }
+        if summary.isEmpty { return "Back up every note" }
+        return "Back up every note\n\(summary)"
+    }
+
+    private func stop() {
+        stampWhenStopped = true
+        task?.cancel()
+    }
+
+    private func begin(manual: Bool) {
+        guard !running, let store else { return }
+        guard UserDefaults.standard.bool(forKey: SlackMCP.fullBackupKey) else { return }
+        guard SlackMCPKeychain.load()?.accessToken != nil else { return }
+        if !manual, !isDue(Date()) { return }
+        stampWhenStopped = true
+        running = true
+        index = 0
+        total = 0
+        currentTitle = ""
+        task = Task { [weak self] in
+            await self?.run(store: store)
+        }
+    }
+
+    private struct SyncOutcome {
+        var lines: [(title: String, note: URL, url: String, emails: [String])]
+        var reconnect: Bool
+        var finished: Int
+    }
+
+    private enum NoteResult: Sendable {
+        case wrote(title: String, note: URL, canvas: String, emails: [String])
+        case skipped(title: String)
+        case reconnect
+        case failed
+        case cancelled
+    }
+
+    /// Five notes at a time. A note that matches its canvas finishes and frees the slot.
+    private static func syncNotes(
+        _ notes: [URL],
+        store: SessionStore,
+        startingAt: Int,
+        progress: @escaping @MainActor (Int, String) -> Void
+    ) async -> SyncOutcome {
+        let width = min(5, notes.count)
+        var lines: [(title: String, note: URL, url: String, emails: [String])] = []
+        var reconnect = false
+        var done = 0
+        await withTaskGroup(of: NoteResult.self) { group in
+            var cursor = 0
+            var stop = false
+            func enqueue() {
+                guard !stop, !Task.isCancelled, cursor < notes.count else { return }
+                let url = notes[cursor]
+                cursor += 1
+                group.addTask { @MainActor in
+                    await oneNote(url, store: store)
+                }
+            }
+            for _ in 0..<width { enqueue() }
+            while let result = await group.next() {
+                done += 1
+                let index = startingAt + done
+                switch result {
+                case .wrote(let title, let note, let canvas, let emails):
+                    lines.append((title, note, canvas, emails))
+                    await progress(index, title)
+                case .skipped(let title):
+                    await progress(index, title)
+                case .reconnect:
+                    reconnect = true
+                    stop = true
+                    await progress(index, "")
+                case .failed, .cancelled:
+                    await progress(index, "")
+                }
+                enqueue()
+            }
+        }
+        return SyncOutcome(lines: lines, reconnect: reconnect, finished: done)
+    }
+
+    @MainActor
+    private static func oneNote(_ url: URL, store: SessionStore) async -> NoteResult {
+        let title = url.deletingPathExtension().lastPathComponent
+        if Task.isCancelled { return .cancelled }
+        if SlackNoteActivity.isSummarizing(url) { return .skipped(title: title) }
+        do {
+            let result = try await SlackCanvasPush.backupNote(url: url, store: store)
+            if result.wrote, let canvas = result.canvasURL, !canvas.isEmpty {
+                return .wrote(title: title, note: url, canvas: canvas, emails: store.attendeeEmails(of: url))
+            }
+            return .skipped(title: title)
+        } catch is CancellationError {
+            return .cancelled
+        } catch let error as SlackMCPError where SlackCanvasPush.needsReconnect(error.message) {
+            return .reconnect
+        } catch {
+            return .failed
+        }
+    }
+
+    private func run(store: SessionStore) async {
+        let notes = store.allSessionURLs().filter { url in
+            let notes = store.loadNotes(url).trimmingCharacters(in: .whitespacesAndNewlines)
+            let transcript = store.rawTranscript(of: url).trimmingCharacters(in: .whitespacesAndNewlines)
+            return !notes.isEmpty || !transcript.isEmpty
+        }
+        let series = notes.filter { store.seriesDisplayName(of: $0) != nil }
+        let meetings = notes.filter { store.seriesDisplayName(of: $0) == nil }
+        total = notes.count + series.count
+        var lines: [(title: String, note: URL, url: String, emails: [String])] = []
+        var reconnect = false
+        var completed = 0
+        let report: @MainActor (Int, String) -> Void = { [weak self] done, title in
+            self?.index = done
+            self?.currentTitle = title
+        }
+        let seriesPass = await Self.syncNotes(series, store: store, startingAt: completed, progress: report)
+        lines.append(contentsOf: seriesPass.lines)
+        reconnect = seriesPass.reconnect
+        completed += seriesPass.finished
+        if !reconnect, !Task.isCancelled {
+            let meetingPass = await Self.syncNotes(meetings, store: store, startingAt: completed, progress: report)
+            lines.append(contentsOf: meetingPass.lines)
+            reconnect = meetingPass.reconnect
+            completed += meetingPass.finished
+        }
+        if !reconnect, !Task.isCancelled {
+            let linked = await Self.syncNotes(series, store: store, startingAt: completed, progress: report)
+            lines.append(contentsOf: linked.lines)
+            reconnect = linked.reconnect
+        }
+        var seen = Set<String>()
+        lines = lines.filter { seen.insert($0.url).inserted }
+        let cancelled = Task.isCancelled
+        let stamp = stampWhenStopped
+        stampWhenStopped = true
+        running = false
+        currentTitle = ""
+        task = nil
+        guard stamp else { return }
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastRunKey)
+        if reconnect && lines.isEmpty {
+            summary = "Slack needs to be connected again."
+            UserDefaults.standard.set(summary, forKey: Self.lastSummaryKey)
+            await SlackCanvasPush.reportBackup(summary)
+            consider()
+            return
+        }
+        guard !lines.isEmpty else {
+            if notes.isEmpty { summary = "Nothing to back up" }
+            consider()
+            return
+        }
+        let when = Date()
+        let sentence = Self.syncSentence(at: when, count: lines.count)
+        if !reconnect {
+            lastSyncSentence = sentence
+            summary = sentence
+            UserDefaults.standard.set(sentence, forKey: Self.lastSummaryKey)
+            UserDefaults.standard.set(sentence, forKey: Self.lastSentenceKey)
+            UserDefaults.standard.set(lines.count, forKey: Self.lastCountKey)
+        } else {
+            summary = "Slack needs to be connected again."
+            UserDefaults.standard.set(summary, forKey: Self.lastSummaryKey)
+        }
+        let head = reconnect ? "Slack needs to be connected again." : sentence
+        await SlackCanvasPush.reportBackup(Self.message(head: head, lines: lines.map { ($0.note, $0.url) }, store: store, stopped: cancelled && !reconnect))
+        consider()
+    }
+
+    private func consider() {
+        alarm?.cancel()
+        alarm = nil
+        guard UserDefaults.standard.bool(forKey: SlackMCP.fullBackupKey) else { return }
+        guard SlackMCPKeychain.load() != nil else { return }
+        let rate = SlackFullBackupRate(rawValue: UserDefaults.standard.string(forKey: SlackMCP.fullBackupRateKey) ?? "") ?? .once
+        guard rate == .daily || rate == .weekly else { return }
+        guard !running else { return }
+        let now = Date()
+        guard let today = Self.ten(on: now) else { return }
+        if now < today {
+            schedule(at: today)
+            return
+        }
+        if isDue(now) {
+            begin(manual: false)
+        } else {
+            schedule(at: Self.nextTen(after: now, includingToday: false))
+        }
+    }
+
+    private func isDue(_ now: Date) -> Bool {
+        let rate = SlackFullBackupRate(rawValue: UserDefaults.standard.string(forKey: SlackMCP.fullBackupRateKey) ?? "") ?? .once
+        let stored = UserDefaults.standard.double(forKey: Self.lastRunKey)
+        guard stored > 0 else { return rate == .daily || rate == .weekly }
+        let last = Date(timeIntervalSince1970: stored)
+        switch rate {
+        case .once:
+            return false
+        case .daily:
+            return !Calendar.current.isDate(last, inSameDayAs: now)
+        case .weekly:
+            return now.timeIntervalSince(last) >= 7 * 24 * 60 * 60
+        }
+    }
+
+    private func schedule(at date: Date) {
+        alarm?.cancel()
+        let delay = date.timeIntervalSinceNow
+        guard delay > 0 else { return }
+        alarm = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await MainActor.run { self?.consider() }
+        }
+    }
+
+    private static func ten(on day: Date) -> Date? {
+        Calendar.current.date(bySettingHour: hour, minute: 0, second: 0, of: day)
+    }
+
+    private static func nextTen(after now: Date, includingToday: Bool) -> Date {
+        if includingToday, let today = ten(on: now), now < today { return today }
+        let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: now) ?? now.addingTimeInterval(86_400)
+        return ten(on: tomorrow) ?? tomorrow
+    }
+
+    /// Settings and the hover callout. "Last sync at 1:28 PM, Dec 21 had 12 notes."
+    private static func syncSentence(at date: Date, count: Int) -> String {
+        let time = date.formatted(date: .omitted, time: .shortened)
+        let day = date.formatted(.dateTime.month(.abbreviated).day())
+        let notes = count == 1 ? "1 note" : "\(count) notes"
+        return "Last sync at \(time), \(day) had \(notes)."
+    }
+
+    /// One Slack message. A series canvas, then each of its meetings on a quoted line.
+    private static func message(head: String, lines: [(note: URL, canvas: String)], store: SessionStore, stopped: Bool) -> String {
+        var rows = [stopped ? "Stopped. \(head)" : head, ""]
+        var used = rows.joined(separator: "\n").utf8.count
+        var shown = 0
+        var order: [URL] = []
+        var seriesCanvas: [URL: String] = [:]
+        var meetings: [URL: [String]] = [:]
+        var loose: [String] = []
+        for line in lines {
+            if store.seriesDisplayName(of: line.note) != nil {
+                if seriesCanvas[line.note] == nil, meetings[line.note] == nil { order.append(line.note) }
+                seriesCanvas[line.note] = line.canvas
+                continue
+            }
+            let filename = line.note.deletingPathExtension().lastPathComponent
+            let series = SessionStore.seriesName(from: filename)
+            let seriesURL = store.seriesFileURL(title: series, in: line.note.deletingLastPathComponent())
+            if store.eventInfo(of: line.note) != nil,
+               FileManager.default.fileExists(atPath: seriesURL.path),
+               let parent = store.slackCanvasURL(of: seriesURL), !parent.isEmpty {
+                if seriesCanvas[seriesURL] == nil, meetings[seriesURL] == nil { order.append(seriesURL) }
+                seriesCanvas[seriesURL] = parent
+                meetings[seriesURL, default: []].append(line.canvas)
+                continue
+            }
+            loose.append(line.canvas)
+        }
+        func append(_ row: String) -> Bool {
+            if used + row.utf8.count > 3500 { return false }
+            rows.append(row)
+            used += row.utf8.count + 1
+            shown += 1
+            return true
+        }
+        for key in order {
+            if let canvas = seriesCanvas[key] {
+                guard append(canvas) else {
+                    rows.append("and \(lines.count - shown) more")
+                    return rows.joined(separator: "\n")
+                }
+                rows.append("")
+                used += 1
+            }
+            for canvas in meetings[key] ?? [] {
+                guard append(canvas) else {
+                    rows.append("and \(lines.count - shown) more")
+                    return rows.joined(separator: "\n")
+                }
+                rows.append("")
+                used += 1
+            }
+            if !(meetings[key] ?? []).isEmpty {
+                rows.append("")
+                used += 1
+            }
+        }
+        for canvas in loose {
+            guard append(canvas) else {
+                rows.append("and \(lines.count - shown) more")
+                return rows.joined(separator: "\n")
+            }
+            rows.append("")
+            used += 1
+        }
+        return rows.joined(separator: "\n")
+    }
+}
+
+/// Email to Slack user id for the life of this launch. A miss is remembered too.
+private actor SlackMentionLookup {
+    static let shared = SlackMentionLookup()
+    private var people: [String: SlackMatchedUser] = [:]
+
+    func id(for email: String, token: String) async -> String? {
+        await user(for: email, token: token)?.id
+    }
+
+    func user(for email: String, token: String) async -> SlackMatchedUser? {
+        let email = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard email.contains("@") else { return nil }
+        if let cached = people[email] {
+            return cached.id.isEmpty ? nil : cached
+        }
+        let found = await Self.lookup(email: email, token: token) ?? SlackMatchedUser(id: "", names: [])
+        people[email] = found
+        return found.id.isEmpty ? nil : found
+    }
+
+    private static func lookup(email: String, token: String) async -> SlackMatchedUser? {
+        guard let url = URL(string: "https://slack.com/api/users.lookupByEmail") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        var components = URLComponents()
+        components.queryItems = [URLQueryItem(name: "email", value: email)]
+        request.httpBody = Data((components.percentEncodedQuery ?? "").utf8)
+        guard let (data, _) = try? await URLSession.shared.data(for: request),
+              let decoded = try? JSONDecoder().decode(SlackEmailLookup.self, from: data),
+              decoded.ok,
+              let user = decoded.user,
+              !user.id.isEmpty
+        else { return nil }
+        return SlackMatchedUser(id: user.id, names: user.names)
+    }
+}
+
+private struct SlackMatchedUser {
+    var id: String
+    var names: [String]
+}
+
+private struct SlackEmailLookup: Decodable {
+    var ok: Bool
+    var user: User?
+    struct User: Decodable {
+        var id: String
+        var realName: String?
+        var profile: Profile?
+        struct Profile: Decodable {
+            var realName: String?
+            var displayName: String?
+            enum CodingKeys: String, CodingKey {
+                case realName = "real_name"
+                case displayName = "display_name"
+            }
+        }
+        enum CodingKeys: String, CodingKey {
+            case id
+            case realName = "real_name"
+            case profile
+        }
+        var names: [String] {
+            [realName, profile?.realName, profile?.displayName]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
     }
 }
 
