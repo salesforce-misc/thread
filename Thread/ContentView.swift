@@ -2223,10 +2223,14 @@ private struct HomeIntroPage: View {
 
     private var rows: [Row] {
         [
+                Row(symbol: "xmark",
+                    title: "Remove a dictation",
+                    detail: "Each saved line on Dictations has an x beside Copy. It removes that one line. Thanks to Maurizio Bella.",
+                    heading: "1.0.31"),
                 Row(symbol: "waveform",
                     title: "System audio",
                     detail: "Settings → Context → Speech Dictation. It starts on. A dictation also hears the computer, and the bubble shows those words with yours. Your microphone leads the pasted line. A loud computer keeps the other voice with it, and the speakers stay out of your line. Dictation still waits while a meeting is being transcribed. This needs Screen Recording. Without it, dictation uses the microphone alone. Thanks to Maurizio Bella.",
-                    heading: "1.0.30"),
+                    heading: "Previous · 1.0.30"),
                 Row(symbol: "person.wave.2",
                     title: "Speaker identification",
                     detail: "On that same page, under System audio, and only while System audio is on. It starts on. It names the other voice from the lit tile in the meeting window, using the rate under Meeting Transcription."),
@@ -5959,6 +5963,15 @@ private struct DictationList: View {
                                 .buttonStyle(.plain)
                                 .help("Copy")
                                 .accessibilityLabel("Copy dictation")
+                                Button { history.remove(item.id) } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 16, height: 16)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove")
+                                .accessibilityLabel("Remove dictation")
                             }
                             .padding(.vertical, 4)
                         }

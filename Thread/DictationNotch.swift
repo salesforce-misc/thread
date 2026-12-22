@@ -68,8 +68,17 @@ final class DictationHistory: ObservableObject {
         trim(to: next)
     }
 
+    func remove(_ id: UUID) {
+        items.removeAll { $0.id == id }
+        persist()
+    }
+
     private func trim(to limit: Int) {
         if items.count > limit { items = Array(items.prefix(limit)) }
+        persist()
+    }
+
+    private func persist() {
         if let data = try? JSONEncoder().encode(items) {
             UserDefaults.standard.set(data, forKey: key)
         }
