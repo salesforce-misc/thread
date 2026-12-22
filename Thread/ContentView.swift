@@ -2223,10 +2223,17 @@ private struct HomeIntroPage: View {
 
     private var rows: [Row] {
         [
+                Row(symbol: "waveform",
+                    title: "System audio",
+                    detail: "Settings → Context → Speech Dictation. It starts on. A dictation also hears the computer, and the bubble shows those words with yours. Your microphone leads the pasted line. A loud computer keeps the other voice with it, and the speakers stay out of your line. Dictation still waits while a meeting is being transcribed. This needs Screen Recording. Without it, dictation uses the microphone alone. Thanks to Maurizio Bella.",
+                    heading: "1.0.30"),
+                Row(symbol: "person.wave.2",
+                    title: "Speaker identification",
+                    detail: "On that same page, under System audio, and only while System audio is on. It starts on. It names the other voice from the lit tile in the meeting window, using the rate under Meeting Transcription."),
                 Row(symbol: "arrow.triangle.2.circlepath",
                     title: "Slack full backup",
                     detail: "Settings → Integration → Slack full backup. It starts off, so recording, summaries, and the notes on this Mac stay as they are. The circle beside New Note shows up only after that switch is on, and only while Slack is connected. Daily and weekly run at 10:00am, or the next time Thread opens. A note that already matches its canvas is left alone. Edits you make in Slack stay in Slack.",
-                    heading: "1.0.29"),
+                    heading: "Previous · 1.0.29"),
                 Row(symbol: "doc.on.doc",
                     title: "Slackbot skill",
                     detail: "On that same page, under Slack full backup. Copy gives you a skill for a Slackbot that searches canvases whose titles start with Thread:. Thread does not run that search, and nothing is sent until Enable Integration is on."),

@@ -22,6 +22,7 @@ import ApplicationServices
 import AVFoundation
 import Carbon
 import Speech
+import ScreenCaptureKit
 
 /// Dictation. Option-Space starts and stops it. The notch shows the transcript,
 /// then the cleaned line, and that line is pasted at the cursor.
@@ -458,6 +459,15 @@ final class DictationNotchSession: ObservableObject {
     private var inputRetired = false
     private var inputObserver: NSObjectProtocol?
     private var transcriber: MeetingTranscriber?
+    private var systemTranscriber: MeetingTranscriber?
+    private var systemCapture: DictationSystemCapture?
+    private var systemCommitted = ""
+    private var systemDraft = ""
+    /// Your line, without the computer's words. The bubble draws both.
+    private var shownMine = ""
+    private var startedSpeakerWatch = false
+    private var speakerWatchStart: Date?
+    private var didAskScreen = false
     private var hotKey: EventHotKeyRef?
     private var hotKeyHandler: EventHandlerRef?
     private var localModifierMonitor: Any?
@@ -589,6 +599,9 @@ final class DictationNotchSession: ObservableObject {
         starting = true
         committed = ""
         draft = ""
+        systemCommitted = ""
+        systemDraft = ""
+        shownMine = ""
         cleanSource = ""
         cleanedForSource = nil
         cleanupCount = 0
@@ -687,8 +700,13 @@ final class DictationNotchSession: ObservableObject {
                 await teardown()
                 return
             }
+            let wave = await openSystemAudio(token: token)
+            guard generation == token else {
+                await teardown()
+                return
+            }
             renewEngine()
-            try installTap(feeding: transcriber)
+            try installTap(feeding: transcriber, wave: wave)
         } catch {
             guard generation == token else { return }
             fail(error.localizedDescription, token: token)
@@ -715,11 +733,12 @@ final class DictationNotchSession: ObservableObject {
         return nil
     }
 
-    private func installTap(feeding transcriber: MeetingTranscriber) throws {
+    private func installTap(feeding transcriber: MeetingTranscriber, wave: PlaybackWave?) throws {
         let input = engine.inputNode
         guard let format = tapFormat(input) else { throw DictationNotchError.noInput }
         input.installTap(onBus: 0, bufferSize: 2048, format: format) { [box] buffer, _ in
             box.feed(buffer)
+            wave?.append(buffer, source: .mic)
             let level = Self.microphoneLevel(buffer)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -749,16 +768,23 @@ final class DictationNotchSession: ObservableObject {
     private func apply(_ text: String, isFinal: Bool, token: Int) {
         guard token == generation, listening else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let echo = micSpanIsEcho() || systemCapture?.wave.latestIsEcho() == true
         if isFinal {
-            if !trimmed.isEmpty {
+            if !trimmed.isEmpty, !echo {
                 committed = committed.isEmpty ? trimmed : committed + " " + trimmed
             }
+            draft = ""
+        } else if echo {
             draft = ""
         } else {
             draft = trimmed
         }
         let raw = [committed, draft].filter { !$0.isEmpty }.joined(separator: " ")
-        guard !raw.isEmpty else { return }
+        guard !raw.isEmpty else {
+            shownMine = ""
+            refreshBubble()
+            return
+        }
         publish(raw, allowOpenEnding: true, learn: false)
     }
 
@@ -787,9 +813,13 @@ final class DictationNotchSession: ObservableObject {
         if line != spelled.text {
             record("glossary", "Glossary", line)
         }
-        let model = NotchController.shared.model
-        model.dictationLine = line
-        if listening { scheduleClean(line) }
+        shownMine = line
+        if listening {
+            scheduleClean(line)
+            refreshBubble()
+        } else {
+            NotchController.shared.model.dictationLine = line
+        }
         return line
     }
 
@@ -826,19 +856,147 @@ final class DictationNotchSession: ObservableObject {
             self.cleanedForSource = text
             self.cleanupCount += 1
             self.record("cleanup-\(self.cleanupCount)", "Cleanup \(self.cleanupCount)", text)
-            NotchController.shared.model.dictationLine = text
+            self.shownMine = text
+            self.refreshBubble()
         }
+    }
+
+    /// Your words, then the computer's, in the same line the bubble already draws.
+    private func refreshBubble() {
+        guard listening else { return }
+        let model = NotchController.shared.model
+        let line = liveShown(mine: shownMine)
+        model.dictationLine = line
+        model.dictationListening = line.isEmpty
+    }
+
+    private func liveShown(mine: String) -> String {
+        let mine = mine.trimmingCharacters(in: .whitespacesAndNewlines)
+        let other = systemRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard systemCapture?.computerWasLoud == true, !other.isEmpty else { return mine }
+        let them = speakerLabel().map { "\($0): \(other)" } ?? other
+        if mine.isEmpty { return them }
+        return "\(mine)  \(them)"
     }
 
     private var currentRaw: String {
         [committed, draft].filter { !$0.isEmpty }.joined(separator: " ")
     }
 
+    private var systemRaw: String {
+        [systemCommitted, systemDraft].filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    /// Missing means on. The meeting recorder is untouched by this switch.
+    private static var systemAudioEnabled: Bool {
+        UserDefaults.standard.object(forKey: AppSettings.dictationSystemAudioKey) as? Bool ?? true
+    }
+
+    private static var speakerIDEnabled: Bool {
+        UserDefaults.standard.object(forKey: AppSettings.dictationSpeakerIDKey) as? Bool ?? true
+    }
+
+    /// Opens the computer's audio when the switch is on and Screen Recording is allowed.
+    /// A refusal leaves dictation on the microphone.
+    private func openSystemAudio(token: Int) async -> PlaybackWave? {
+        guard Self.systemAudioEnabled, screenCaptureAllowed() else { return nil }
+        let capture = DictationSystemCapture()
+        let system = MeetingTranscriber(source: .system, locale: MeetingLanguageSetting.locale)
+        system.onUpdate = { [weak self] text, isFinal, _ in
+            Task { @MainActor in
+                self?.applySystem(text, isFinal: isFinal, token: token)
+            }
+        }
+        do {
+            try await system.start()
+            guard generation == token else {
+                await system.stop()
+                return nil
+            }
+            try await capture.start()
+            capture.setTranscriber(system)
+            systemTranscriber = system
+            systemCapture = capture
+            if Self.speakerIDEnabled {
+                speakerWatchStart = Date()
+                startedSpeakerWatch = true
+                SpeakerVisionMonitor.shared.start()
+            }
+            return capture.wave
+        } catch {
+            await system.stop()
+            await capture.stop()
+            return nil
+        }
+    }
+
+    private func screenCaptureAllowed() -> Bool {
+        if CGPreflightScreenCaptureAccess() { return true }
+        guard !didAskScreen else { return false }
+        didAskScreen = true
+        return CGRequestScreenCaptureAccess()
+    }
+
+    private func applySystem(_ text: String, isFinal: Bool, token: Int) {
+        guard token == generation, listening || finishing else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isFinal {
+            if !trimmed.isEmpty {
+                systemCommitted = systemCommitted.isEmpty ? trimmed : systemCommitted + " " + trimmed
+            }
+            systemDraft = ""
+        } else {
+            systemDraft = trimmed
+        }
+        refreshBubble()
+    }
+
+    /// The microphone stretch is the speakers, so it stays out of your line.
+    private func micSpanIsEcho() -> Bool {
+        guard let wave = systemCapture?.wave, let span = transcriber?.audioSpan else { return false }
+        return wave.echoFraction(from: span.start, to: span.end) >= 0.6
+    }
+
+    /// The lit tile during this dictation. Your own name is left off.
+    private func speakerLabel() -> String? {
+        guard startedSpeakerWatch, let start = speakerWatchStart else { return nil }
+        let monitor = SpeakerVisionMonitor.shared
+        let name = monitor.timeline.dominantName(from: start, to: Date())?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let name, !name.isEmpty else { return nil }
+        if let local = monitor.localName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !local.isEmpty,
+           name.caseInsensitiveCompare(local) == .orderedSame {
+            return nil
+        }
+        return name
+    }
+
+    private static func joinedLine(mine: String, other: String, name: String?) -> String {
+        let mine = mine.trimmingCharacters(in: .whitespacesAndNewlines)
+        let other = other.trimmingCharacters(in: .whitespacesAndNewlines)
+        var parts: [String] = []
+        if !mine.isEmpty { parts.append(mine) }
+        if !other.isEmpty {
+            if let name, !name.isEmpty {
+                parts.append("\(name): \(other)")
+            } else {
+                parts.append(other)
+            }
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
     private func beginStop() {
         DictationChime.stop()
         cleanTask?.cancel()
         captureFocus()
-        let line = publish(currentRaw, allowOpenEnding: true, learn: true)
+        if systemCapture?.wave.latestIsEcho() == true { draft = "" }
+        let mine = publish(currentRaw, allowOpenEnding: true, learn: true)
+        let dropMine = micSpanIsEcho()
+        let other = systemRaw
+        let keepOther = systemCapture?.computerWasLoud == true && !other.isEmpty
+        let name = keepOther ? speakerLabel() : nil
         generation &+= 1
         let token = generation
         listening = false
@@ -852,17 +1010,30 @@ final class DictationNotchSession: ObservableObject {
         Task {
             await self.teardown()
             guard token == self.generation else { return }
-            guard !line.isEmpty else {
+            let spoken = dropMine ? "" : mine
+            guard !spoken.isEmpty || keepOther else {
                 self.finishing = false
                 model.dictationCleaning = false
                 self.collapseNow()
                 return
             }
             let format = UserDefaults.standard.object(forKey: AppSettings.dictationAutoFormatKey) as? Bool ?? true
-            let cleaned = await model.engine?.cleanDictation(line, format: format)
+            let cleaned = spoken.isEmpty ? "" : await model.engine?.cleanDictation(spoken, format: format)
             guard token == self.generation else { return }
-            let rewritten = SpellingCommand.apply(self.unwrap(cleaned ?? line), allowOpenEnding: true).text
-            let final = self.withoutFillers(self.polished(rewritten, learn: false))
+            let rewritten = spoken.isEmpty
+                ? ""
+                : SpellingCommand.apply(self.unwrap(cleaned ?? spoken), allowOpenEnding: true).text
+            let yours = self.withoutFillers(self.polished(rewritten, learn: false))
+            let theirs = keepOther
+                ? self.withoutFillers(self.polished(other, learn: false))
+                : ""
+            let final = Self.joinedLine(mine: yours, other: theirs, name: name)
+            guard !final.isEmpty else {
+                self.finishing = false
+                model.dictationCleaning = false
+                self.collapseNow()
+                return
+            }
             model.dictationCleaning = false
             model.dictationLine = final
             DictationHistory.shared.add(final)
@@ -897,6 +1068,9 @@ final class DictationNotchSession: ObservableObject {
         collapseTask = nil
         committed = ""
         draft = ""
+        systemCommitted = ""
+        systemDraft = ""
+        shownMine = ""
         cleanSource = ""
         cleanedForSource = nil
         focusElement = nil
@@ -916,6 +1090,20 @@ final class DictationNotchSession: ObservableObject {
     }
 
     private func teardown() async {
+        let capture = systemCapture
+        systemCapture = nil
+        capture?.setTranscriber(nil)
+        let system = systemTranscriber
+        systemTranscriber = nil
+        await capture?.stop()
+        await system?.stop()
+        if startedSpeakerWatch {
+            startedSpeakerWatch = false
+            speakerWatchStart = nil
+            if NotchController.shared.model.capture?.isActive != true {
+                SpeakerVisionMonitor.shared.stop()
+            }
+        }
         renewEngine()
         let current = transcriber
         transcriber = nil
@@ -1312,5 +1500,83 @@ private enum DictationNotchError: LocalizedError {
         switch self {
         case .noInput: return "No microphone is available"
         }
+    }
+}
+
+/// Display audio for one dictation. The microphone stays a separate listener.
+private final class DictationSystemCapture: NSObject, SCStreamOutput, SCStreamDelegate {
+    let wave = PlaybackWave()
+    private let box = TranscriberBox()
+    private let queue = DispatchQueue(label: "com.thread.dictation.system")
+    private let lock = NSLock()
+    private var stream: SCStream?
+    private var heardLoud = false
+
+    var computerWasLoud: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return heardLoud
+    }
+
+    func setTranscriber(_ transcriber: MeetingTranscriber?) {
+        box.set(transcriber)
+    }
+
+    func start() async throws {
+        wave.setActive(true)
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        guard let display = content.displays.first else {
+            throw DictationNotchError.noInput
+        }
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let config = SCStreamConfiguration()
+        config.capturesAudio = true
+        config.excludesCurrentProcessAudio = true
+        config.sampleRate = 48_000
+        config.channelCount = 2
+        config.width = 2
+        config.height = 2
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 6)
+        let stream = SCStream(filter: filter, configuration: config, delegate: self)
+        try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        try await stream.startCapture()
+        self.stream = stream
+    }
+
+    func stop() async {
+        if let stream {
+            try? await stream.stopCapture()
+        }
+        stream = nil
+        box.set(nil)
+        wave.setActive(false)
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .audio, sampleBuffer.isValid, let pcm = sampleBuffer.makePCMBuffer() else { return }
+        if Self.isLoud(pcm) {
+            lock.lock()
+            heardLoud = true
+            lock.unlock()
+        }
+        wave.append(pcm, source: .system)
+        box.feed(pcm)
+    }
+
+    /// The same loudness a meeting treats as the call, not a quiet floor.
+    private static func isLoud(_ buffer: AVAudioPCMBuffer) -> Bool {
+        let frames = Int(buffer.frameLength)
+        let channels = Int(buffer.format.channelCount)
+        guard frames > 0, channels > 0, let data = buffer.floatChannelData else { return false }
+        var sum: Float = 0
+        let scale = 1 / Float(channels)
+        for channel in 0..<channels {
+            let samples = data[channel]
+            for index in 0..<frames {
+                sum += abs(samples[index]) * scale
+            }
+        }
+        return sum / Float(frames) >= 0.02
     }
 }

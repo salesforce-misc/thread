@@ -93,6 +93,10 @@ enum AppSettings {
     /// The final dictation line may become sentences, bullets, or a mix.
     /// Missing means on.
     static let dictationAutoFormatKey = "dictation.autoFormat"
+    /// A dictation also hears the computer. Missing means on.
+    static let dictationSystemAudioKey = "dictation.systemAudio"
+    /// Names the other voice from the meeting window. Missing means on.
+    static let dictationSpeakerIDKey = "dictation.speakerIdentification"
     /// How many finished dictation lines the Dictations page keeps. 5, 10, or 50.
     static let dictationKeepKey = "dictation.keep"
 }

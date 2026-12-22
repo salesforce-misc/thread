@@ -357,6 +357,8 @@ private struct ContextSettingsPane: View {
     @AppStorage(AppSettings.glossaryEnabledKey) private var glossaryEnabled = true
     @AppStorage(AppSettings.meetingGlossaryEnabledKey) private var meetingGlossaryEnabled = true
     @AppStorage(AppSettings.dictationAutoFormatKey) private var autoFormat = true
+    @AppStorage(AppSettings.dictationSystemAudioKey) private var dictationSystemAudio = true
+    @AppStorage(AppSettings.dictationSpeakerIDKey) private var dictationSpeakerID = true
     @AppStorage(AppSettings.dictationKeepKey) private var dictationKeep = 5
     @AppStorage(AppSettings.speakerIdentificationKey)
     private var speakerRate = SpeakerIdentificationRate.standard
@@ -431,6 +433,18 @@ private struct ContextSettingsPane: View {
             Section("Speech Dictation") {
                 ShortcutSetting()
                     .id(SettingsRoute.dictationAnchor)
+                Toggle("System audio", isOn: $dictationSystemAudio)
+                    .listRowSeparator(.hidden)
+                Text("A dictation also hears the computer. Your microphone is the line that is pasted. A loud computer keeps the other voice with it. This needs Screen Recording. Without it, dictation uses the microphone alone.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if dictationSystemAudio {
+                    Toggle("Speaker identification", isOn: $dictationSpeakerID)
+                        .listRowSeparator(.hidden)
+                    Text("Names the other voice from the lit tile in the meeting window. It uses the rate under Meeting Transcription.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
                 Stepper(value: Binding(
                     get: {
                         DictationHistory.steps.firstIndex(of: dictationKeep)
